@@ -4412,7 +4412,12 @@ window.attBadge = (d) => (d.off_day_worked
     absent:       '<span class="badge bad">Absent</span>',
     paid_leave:   '<span class="badge ok">Paid absence</span>',
     unpaid_leave: '<span class="badge bad">Unpaid leave</span>',
-    off:          '<span class="badge">Day off</span>',
+    off:          '<span class="badge">Day off · paid</span>',
+    // Two kinds of day went into the sheet and never reached this list, so each
+    // of them showed as a day with no word against it at all — the one state a
+    // row must never be in, on a table somebody reads to check a deduction.
+    unpaid_off:   '<span class="badge warn">Day off · unpaid</span>',
+    gone:         '<span class="badge">Left the studio</span>',
     today:        '<span class="badge warn">Today — not in yet</span>',
   }[d.status] || '');
 
