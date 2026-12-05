@@ -4240,7 +4240,10 @@ PAGES.staffmember = async (c) => {
       <div class="hint" style="margin:0 2px 6px">Her day off too, but the month does not pay for it — ${money(dayRate)} a day comes off, the same as any day the salary was not for. It is not an absence and nothing is marked against her. A day already paid above cannot be made unpaid as well.</div>
       <div class="filters">${WEEKDAYS_LABELS.map(([k, l]) => `<span class="chip ${unpaidSet.has(k) ? 'active' : ''}${offSet.has(k) ? ' off' : ''}" onclick="${offSet.has(k) ? '' : `toggleUnpaidOffDay(${id},'${k}')`}" ${offSet.has(k) ? 'style="opacity:.35"' : ''}>${l}</span>`).join('')}</div>
       <div class="sec-title">This month so far</div>
-      <div id="mtdCard" class="card"><div class="hint" style="margin:0">Working it out…</div></div>`;
+      <div id="mtdCard" class="card"><div class="hint" style="margin:0">Working it out…</div></div>
+      <div class="sec-title">Remove her</div>
+      <div class="hint" style="margin:0 2px 8px">Taking somebody off the records destroys every month she ever worked here — what she was paid, what she was owed, and the settling-up. If she has simply left, her last day keeps all of it and takes her off the payroll just the same.</div>
+      <button class="btn danger" onclick="delStaff(${id},'${esc(String(s.name || '')).replace(/'/g, "\\'")}')">Remove from the records</button>`;
   } else if (tab === 'settle') {
     // What is left between her and the studio, as one number, with every line
     // that made it underneath. The answer can go either way, and the screen
@@ -4550,6 +4553,28 @@ window.settleUp = (id, months, advanceLeft) => {
     toast(`Recorded · ${(r.salary_payments || []).length} month(s), ${r.instalments_settled || 0} instalment(s)`);
     go('staffmember');
   });
+};
+/* Taking somebody off the records for good.
+   The endpoint has always been there; nothing on the staff screen reached it,
+   so it could not be done at all. It cascades: her days, her leave, her
+   advances, every salary recorded as sent to her. That is the whole of what
+   the studio can later say about what it paid her, so the dialog names each
+   kind before it goes, and her name has to be typed to be sure it is her. */
+window.delStaff = async (id, name) => {
+  const typed = prompt(`Remove ${name} from the records?\n\n`
+    + `This destroys, for good:\n`
+    + `   · every day of attendance\n`
+    + `   · her days off, her leave and her absences\n`
+    + `   · her advances, and what was still standing on them\n`
+    + `   · every salary recorded as sent to her, and the settling-up\n\n`
+    + `After this the studio can no longer say what it paid her.\n`
+    + `"She has left the studio" keeps all of it and takes her off the payroll just the same.\n\n`
+    + `To go ahead, type her name:`);
+  if (typed === null) return;
+  if (typed.trim() !== String(name).trim()) return toast('The name did not match — nothing was removed');
+  await DEL('/api/users/' + id);
+  toast(`${name} was removed`);
+  go('staff');
 };
 window.markBack = (id) => confirmDel(
   'She is back?\n\nHer last day comes off, and her sheet goes back to counting every day of the month as it did before.',
