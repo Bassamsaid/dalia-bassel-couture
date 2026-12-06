@@ -1,6 +1,6 @@
-import { useState } from 'react';
-import { initials, roleLabel, mediaUrl, POST } from './api.js';
-import { NAV, BOTTOM, legacyUrl } from './nav.js';
+import { useEffect, useState } from 'react';
+import { initials, roleLabel, mediaUrl, GET } from './api.js';
+import { bottomItems, legacyUrl } from './nav.js';
 
 /* A drawn bell rather than an emoji — it sits on the line properly and follows
    the type colour. */
@@ -25,62 +25,62 @@ function Avatar({ user, cls = 'pav' }) {
   return <span className={cls}>{initials(user && user.name)}</span>;
 }
 
-function Drawer({ user, page, go, onClose }) {
-  const rows = NAV[user.role] || NAV.staff;
-  return (
-    <div className="drawer-back" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="drawer">
-        <div className="drawer-head">
-          <div className="logo">DB</div>
-          <div><div className="dn">{user.name}</div><div className="dr">{roleLabel(user.role)}</div></div>
-        </div>
-        <div className="drawer-nav">
-          {rows.map(([k, label, ic, opt]) => (
-            <button key={k} className={'draw-item' + (page === k ? ' active' : '')}
-              onClick={() => { onClose(); go(k, opt); }}>
-              <span className="ic">{ic}</span>{label}
-            </button>
-          ))}
-        </div>
-        <button className="btn sec" style={{ marginTop: 8 }}
-          onClick={async () => { try { await POST('/api/logout'); } catch (e) { /* signed out either way */ } location.href = '/'; }}>
-          Sign out
-        </button>
-      </div>
-    </div>
-  );
-}
-
-/* The frame every screen sits in: the bar across the top, the row along the
-   bottom, and the drawer behind the logo — the same three the studio already
-   knows, down to the class names, because they share the one stylesheet. */
+/* The frame every screen sits in: the bar across the top and the four buttons
+   along the bottom — the same two the app in service draws, down to the class
+   names, because they share the one stylesheet. There is no side drawer any
+   more: the logo and her name open her profile, exactly as they do there. */
 export default function Shell({ user, page, go, children }) {
-  const [drawer, setDrawer] = useState(false);
-  const bottom = BOTTOM[user.role] || (NAV[user.role] || NAV.staff).slice(0, 5);
-  const navFor = (k) => (NAV[user.role] || NAV.staff).find(([key]) => key === k);
+  const [unread, setUnread] = useState(0);
+  const bottom = bottomItems(user);
+
+  // The bell's count, as the top bar of the app in service shows it. A count
+  // that cannot be fetched is simply not shown — it is no reason to fail.
+  useEffect(() => {
+    let live = true;
+    const load = () => GET('/api/notifications/count')
+      .then((r) => { if (live) setUnread(Number(r && r.unread) || 0); })
+      .catch(() => {});
+    load();
+    const t = setInterval(load, 60000);
+    return () => { live = false; clearInterval(t); };
+  }, []);
+
+  const open = (k, opt) => go(k, opt);
+  // Back: to the page she came from when there is one, otherwise to the apps,
+  // which is where the back arrow of the app in service ends up too.
+  const back = () => {
+    let same = false;
+    try { same = !!document.referrer && new URL(document.referrer).origin === location.origin; } catch (e) { /* no referrer */ }
+    if (same && history.length > 1) history.back();
+    else location.href = legacyUrl('apps');
+  };
+
   return (
     <>
       <div className="app">
         <div className="topbar">
-          <div className="logo" onClick={() => setDrawer(true)} style={{ cursor: 'pointer' }}>DB</div>
+          <button type="button" className="icon-btn back-btn" id="backBtn" onClick={back} aria-label="Back" title="Back" style={{ display: 'flex' }}>‹</button>
+          <div className="logo" role="button" tabIndex={0} aria-label="My profile" title="My profile" style={{ cursor: 'pointer' }}
+            onClick={() => open('profile')} onKeyDown={(e) => { if (e.key === 'Enter') open('profile'); }}>DB</div>
           <h1>Dalia Bassel</h1>
-          <button className="bell-btn" onClick={() => { location.href = legacyUrl('notifications'); }} aria-label="Notifications"><Bell /></button>
-          <button className="profile-btn" onClick={() => setDrawer(true)} aria-label={user.name}>
+          <button type="button" className="icon-btn bell-btn" onClick={() => open('notifications')} aria-label="Notifications" title="Notifications">
+            <Bell />
+            {unread > 0 && <span className="bell-badge" id="bellBadge">{unread > 99 ? '99+' : unread}</span>}
+          </button>
+          <button type="button" className="profile-btn" onClick={() => open('profile')} aria-label={user.name} title={user.name}>
             <span className="who">{user.name}<br /><span className="muted">{roleLabel(user.role)}</span></span>
             <Avatar user={user} />
           </button>
         </div>
         <div className="content" id="content">{children}</div>
       </div>
-      <div className={'bottomnav bn' + bottom.length} id="nav">
-        {bottom.map(([k, label, ic]) => (
-          <button key={k} data-p={k} className={page === k ? 'active' : ''}
-            onClick={() => { const row = navFor(k); go(k, row && row[3]); }}>
+      <div className="bottomnav bn4 bn-apps" id="nav">
+        {bottom.map(([k, label, ic, opt]) => (
+          <button type="button" key={k} data-p={k} className={page === k ? 'active' : ''} onClick={() => open(k, opt)}>
             <span className="ic">{ic}</span>{label}
           </button>
         ))}
       </div>
-      {drawer && <Drawer user={user} page={page} go={go} onClose={() => setDrawer(false)} />}
     </>
   );
 }

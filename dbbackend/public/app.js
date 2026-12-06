@@ -5,6 +5,11 @@
 const $ = (s, r = document) => r.querySelector(s);
 const root = () => $('#root');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// A value going into code inside an onclick="…": a quoted JS string, then made
+// safe for the attribute. esc() alone is not enough there — the browser turns
+// &#39; back into a quote before the code runs, so a name like O'Neil (or worse)
+// could break out of the string.
+const jsq = (s) => esc(JSON.stringify(String(s ?? '')));
 /* An amount sits next to Arabic names all over this app, and the browser's
    bidirectional algorithm reorders a bare "10,000 EGP" against them — the
    currency ends up across the line from its number. <bdi> isolates the amount so
@@ -23,20 +28,69 @@ window.mediaUrl = mediaUrl;
 // so those places take moneyText.
 // Whole pounds, or two decimals when there really are piastres — never the
 // 203,562.4 that a plain toLocaleString leaves behind.
+// A minus amount is written with a true minus sign (−), not the hyphen
+// toLocaleString gives: a hyphen is thin, sits low, and next to a dash in the
+// line ("Advance - -666") it reads as punctuation rather than as money owed.
+// The sign is only added when the figure as shown is not zero, so a -0.003
+// rounding rest never appears as "−0 EGP".
+const _cur = () => (window._cfg && window._cfg.currency) || 'EGP';
+const _signed = (v, digits) => {
+  const s = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return (v < 0 && /[1-9]/.test(s) ? '−' : '') + s;
+};
 const moneyText = (n) => {
   const v = Number(n || 0);
   const d = Math.abs(v % 1) > 0.0001 ? 2 : 0;
-  return `${v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })} ${(window._cfg && window._cfg.currency) || 'EGP'}`;
+  return `${_signed(v, d)} ${_cur()}`;
 };
-const money = (n) => `<bdi>${moneyText(n)}</bdi>`;
+// a minus amount also carries the class "neg", so it shows in red wherever it
+// sits (a hero on the brand gradient keeps its own white — see styles.css).
+// The class "m" marks it as money, which never breaks between figure and
+// currency; a name or note in a <bdi> of its own still wraps like any text.
+const _bdi = (text) => `<bdi class="m${text.charAt(0) === '−' ? ' neg' : ''}">${text}</bdi>`;
+const money = (n) => _bdi(moneyText(n));
 /* The totals on Home are read at a glance, so they are shown in whole pounds.
    Nothing you act on loses its piastres — a salary, an invoice, a payment all
    keep them. Only these totals are rounded, where ".97" on 274,721 is noise,
    and every line of the card is rounded the same way so the three still add
-   up on the screen. */
-const money0Text = (n) => `${Math.round(Number(n || 0)).toLocaleString('en-US')} ${(window._cfg && window._cfg.currency) || 'EGP'}`;
-const money0 = (n) => `<bdi>${money0Text(n)}</bdi>`;
+   up on the screen. The rule everywhere: totals, tiles and heroes use money0;
+   one single payment or cost uses money. */
+const money0Text = (n) => `${_signed(Math.round(Number(n || 0)), 0)} ${_cur()}`;
+const money0 = (n) => _bdi(money0Text(n));
 const dt = (s) => s ? String(s).slice(0, 10) : '—';
+/* A date to be read on a list: "8 Oct", and "8 Oct 2025" when it is not this
+   year. Forms, exports, receipts and payslips keep the full date (dt above) —
+   this is only for what is shown in rows and headings. Takes "2026-10-08" or a
+   stored date-time; anything it cannot read comes back as it was. */
+const _MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const _MONTH = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+function fmtDay(s) {
+  if (!s) return '—';
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s));
+  if (!m) return String(s);
+  const y = m[1], mo = Number(m[2]), d = Number(m[3]);
+  if (!mo || mo > 12 || !d) return String(s);
+  const thisYear = String(today()).slice(0, 4);
+  return `${d} ${_MON[mo - 1]}${y === thisYear ? '' : ' ' + y}`;
+}
+/* "2026-12" → "December 2026" (the month boxes and month headings) */
+function fmtMonth(ym, short) {
+  const m = /^(\d{4})-(\d{2})/.exec(String(ym || ''));
+  if (!m || !Number(m[2]) || Number(m[2]) > 12) return String(ym || '');
+  return `${(short ? _MON : _MONTH)[Number(m[2]) - 1]} ${m[1]}`;
+}
+/* One way to write a length of time everywhere: "7h 30m", "2h", "45m".
+   Set on window rather than declared, because portal.js still has a fmtDur of
+   its own until it is moved over, and two declarations of one name would stop
+   the whole script from loading. */
+window.fmtDur = (min) => {
+  const t = Math.max(0, Math.round(Number(min) || 0));
+  const h = Math.floor(t / 60), r = t % 60;
+  if (!h) return `${r}m`;
+  return r ? `${h}h ${String(r).padStart(2, '0')}m` : `${h}h`;
+};
+window.fmtDay = fmtDay;
+window.fmtMonth = fmtMonth;
 const initials = (n) => (n || '?').trim().slice(0, 2).toUpperCase();
 /* The studio's day, not UTC's. Egypt is three hours ahead, so from nine in the
    evening until midnight UTC is still on yesterday's date — a form filled in at
@@ -84,6 +138,25 @@ function toast(msg, kind) {
   clearTimeout(toast._t);
   toast._t = setTimeout(() => t.classList.remove('show'), bad ? 4200 : 2400);
 }
+// The safety net: a button whose save or delete fails without catching it used
+// to fail in silence. Whatever the server said now shows up as a red note.
+window.addEventListener('unhandledrejection', (ev) => {
+  const err = ev.reason;
+  if (!err || !err.message || err.name === 'AbortError') return;
+  toast(plainError(err), 'error');
+});
+/* What the server or the browser said, as a sentence somebody can read. The
+   server answers a refusal with the bare word "forbidden" and a lost sign-in
+   with "unauthorized"; a dropped connection comes back as "Failed to fetch".
+   None of those should ever be what a person sees. */
+function plainError(e) {
+  const m = String((e && e.message) || e || '').trim();
+  if (/^forbidden$/i.test(m)) return 'You do not have access to this. If you need it for your work, ask the studio to add it.';
+  if (/^unauthori[sz]ed$/i.test(m)) return 'You are signed out. Please sign in again.';
+  if (!m || /failed to fetch|networkerror|load failed|connection error|network request failed/i.test(m)) return 'Could not load this. Check the internet and try again.';
+  return m;
+}
+window.plainError = plainError;
 /* iOS Safari has no Vibration API at all, so the shake carries it there */
 function buzz(pattern) {
   try { if (navigator.vibrate) navigator.vibrate(pattern || [70, 60, 70, 60, 140]); } catch (e) {}
@@ -92,19 +165,36 @@ window.buzz = buzz;
 function lazyImgs(sel) {
   document.querySelectorAll(sel + ' img').forEach((im) => { im.loading = 'lazy'; im.decoding = 'async'; });
 }
+/* A bottom sheet. Its title and the ✕ share one header row that stays at the
+   top while the body scrolls, so closing never needs a scroll back up. Nearly
+   every sheet starts with its <h3>; that heading is lifted into the header
+   row here, so none of the callers has to change. A sheet without one still
+   gets the row, with only the ✕. Put the main buttons in sheetFoot(…) as the
+   last thing in the sheet and they stay visible at the bottom. */
 function modal(html) {
   const mr = ensureEl('modal-root');
-  mr.innerHTML = `<div class="modal-back" onclick="if(event.target===this)closeModal()"><div class="modal">
-    <button class="close" onclick="closeModal()">✕</button>${html}</div></div>`;
+  let body = String(html);
+  let head = '';
+  const m = /^\s*<h3(\s[^>]*)?>([\s\S]*?)<\/h3>/.exec(body);
+  if (m) { head = `<h3${m[1] || ''}>${m[2]}</h3>`; body = body.slice(m[0].length); }
+  // A sheet with a sticky footer loses its own bottom padding (the footer
+  // already leaves room for the home bar). Marked by a class rather than left
+  // to :has(), which older iPhones and Firefox do not know.
+  const foot = /class="[^"]*\b(sheet-foot|wnav)\b/.test(body) ? ' has-foot' : '';
+  mr.innerHTML = `<div class="modal-back" onclick="if(event.target===this)closeModal()"><div class="modal${foot}" role="dialog" aria-modal="true">
+    <div class="sheet-head">${head || '<span class="sheet-head-sp"></span>'}<button type="button" class="icon-btn close" onclick="closeModal()" aria-label="Close" title="Close">✕</button></div>${body}</div></div>`;
   lazyImgs('#modal-root');
 }
+/* the sticky footer of a sheet: its main buttons, always in reach */
+const sheetFoot = (inner) => `<div class="sheet-foot">${inner}</div>`;
+window.sheetFoot = sheetFoot;
 function closeModal() { const m = document.getElementById('modal-root'); if (m) m.innerHTML = ''; }
 window.closeModal = closeModal;
 
 function lightbox(src, cap) {
   const mr = ensureEl('modal-root');
   mr.innerHTML = `<div class="lightbox" onclick="if(event.target===this)closeModal()">
-    <button class="x" onclick="closeModal()">✕</button>
+    <button class="x icon-btn" onclick="closeModal()" aria-label="Close" title="Close">✕</button>
     <img src="${esc(src)}" alt=""/>${cap ? `<div class="cap">${esc(cap)}</div>` : ''}</div>`;
 }
 window.lightbox = lightbox;
@@ -245,8 +335,10 @@ function gallery(media, opts = {}) {
     ? `<div class="gl-slide"><video class="gl-video" src="${esc(mediaUrl(m.file))}" controls playsinline muted
          preload="metadata" ${m.poster ? `poster="${esc(mediaUrl(m.poster))}"` : ''}></video>
          <button class="gl-sound" onclick="glSound(this)" aria-label="Sound on">🔇</button></div>`
+    // a picture that cannot load leaves a soft placeholder with the studio's
+    // sign (styles.css .gl-miss), not an empty lavender block that looks broken
     : `<div class="gl-slide"><img class="gl-img" src="${esc(mediaUrl(m.file))}" alt=""
-         onclick="lightbox('${esc(mediaUrl(m.file))}')"/></div>`).join('');
+         onclick="lightbox(this.src)" onerror="this.parentNode.classList.add('gl-miss')"/></div>`).join(''); // the image's own address: no file name is pasted into code
   return `<div class="gl" data-n="${list.length}">
     <div class="gl-track" id="${id}" onscroll="glScroll('${id}')">${slides}</div>
     ${list.length > 1 ? `<div class="gl-dots" id="${id}_d">${list.map((m, i) =>
@@ -297,8 +389,8 @@ function cropImage(dataUrl, aspect, cb) {
       </div>
       <label style="text-align:center">Zoom</label>
       <input id="cropZoom" type="range" min="1" max="4" step="0.01" value="1" />
-      <button class="btn" style="margin-top:12px" id="cropSave">Save photo</button>
-    </div>`);
+    </div>
+    ${sheetFoot('<button class="btn" id="cropSave">Save photo</button>')}`);
   const cv = $('#cropCv'), ctx = cv.getContext('2d'), img = new Image();
   const st = { scale: 1, base: 1, x: 0, y: 0, dragging: false, lx: 0, ly: 0 };
   img.onload = () => {
@@ -348,12 +440,156 @@ document.addEventListener('pointerdown', (e) => {
   setTimeout(() => rip.remove(), 600);
 });
 
-const state = { user: null, page: null, nav: [], stack: [], hidden: new Set(), groupTab: {} };
+const state = { user: null, page: null, nav: [], stack: [], groupTab: {}, rightsMeta: null };
 
-/* which sections are hidden for the signed-in user's role (admin sees everything) */
+/* ---------- access rights ----------
+   Every person has one level per app (none < own < view < edit < approve < full)
+   plus two switches: client names & phones, and money figures. The server sends
+   them with /api/me and checks the very same levels on every request, so the menu
+   only ever offers what the server will actually answer. The role still decides
+   which home screen and which menu layout somebody gets; the rights decide what
+   is in it. */
+const LEVELS = ['none', 'own', 'view', 'edit', 'approve', 'full'];
+const lvRank = (lv) => LEVELS.indexOf(lv);
+function myRights() {
+  const u = state.user;
+  if (!u) return null;
+  if (u.rights && u.rights.apps) return u.rights;
+  // an older server that does not send rights yet: fall back to the role's preset
+  const p = state.rightsMeta && state.rightsMeta.presets && state.rightsMeta.presets[u.role];
+  if (p) return p;
+  return u.role === 'admin' ? { apps: {}, clients: true, money: true, _all: true } : { apps: { me: 'own' }, clients: false, money: false };
+}
+function myLevel(app) {
+  const r = myRights();
+  if (!r) return 'none';
+  if (r._all) return 'full';
+  return r.apps[app] || 'none';
+}
+/* at least this level in this app? */
+function canApp(app, lv) { return lvRank(myLevel(app)) >= lvRank(lv || 'own'); }
+function seesClientsUI() { const r = myRights(); return !!(r && r.clients); }
+function seesMoneyUI() { const r = myRights(); return !!(r && r.money); }
+/* the level this person's role would give them in an app — what they were given
+   on top of it decides which extra menu items appear */
+function presetLevel(app) {
+  const m = state.rightsMeta, u = state.user;
+  const p = m && m.presets && u && m.presets[u.role];
+  return (p && p.apps && p.apps[app]) || 'none';
+}
+function grantedBeyondRole(app) {
+  if (!state.rightsMeta) return false; // without the presets there is nothing to compare with
+  return lvRank(myLevel(app)) > lvRank(presetLevel(app));
+}
+window.canApp = canApp; window.seesClientsUI = seesClientsUI; window.seesMoneyUI = seesMoneyUI;
+
+/* What each page needs. Any one of the alternatives is enough; a third item
+   'money' or 'clients' also asks for that switch. A page not listed here is
+   open to everyone signed in (it checks its own rows, and the server does too). */
+const PAGE_RIGHTS = {
+  // Settings
+  members: [['settings', 'view']],
+  config: [['settings', 'edit']],
+  permissions: [['settings', 'edit']],
+  // Academy
+  students: [['academy', 'view']],
+  // The whole fee sheet as a page: the studio hid it from managers, so it takes
+  // Approve. A manager still sees one student's fees on her record (the server
+  // lets academy Edit read the sheet for that and for adding a payment).
+  finance: [['academy', 'approve']],
+  rounds: [['academy', 'edit']],
+  round: [['academy', 'view']],
+  courses: [['academy', 'view'], ['classroom', 'own']],
+  courses_staff: [['classroom', 'view']],
+  courses_trainee: [['classroom', 'own']],
+  // Classroom
+  homework: [['classroom', 'own']],
+  homework_trainee: [['classroom', 'own']],
+  task: [['classroom', 'view']],
+  quizzes: [['classroom', 'own']],
+  quizzes_trainee: [['classroom', 'own']],
+  notes: [['classroom', 'own']],
+  notes_trainee: [['classroom', 'own']],
+  // Feed
+  dalia: [['feed', 'view']],
+  about: [['feed', 'view']],
+  about_view: [['feed', 'view']],
+  // Messages
+  help: [['messages', 'own']],
+  chat: [['messages', 'own']],
+  chats: [['messages', 'view']],
+  // Dresses
+  dresses: [['dresses', 'own']],
+  mydresses: [['dresses', 'own']],
+  dress: [['dresses', 'view']],
+  newdress: [['dresses', 'edit']],
+  openwork: [['dresses', 'approve']],
+  collections: [['dresses', 'approve', 'money']],
+  owed: [['dresses', 'approve', 'money']],
+  sales: [['dresses', 'approve', 'money']],
+  dressprofit: [['dresses', 'approve', 'money']],
+  // her own hours on the dresses: logging them needs the dress book (the server
+  // also asks that she works here)
+  myhours: [['dresses', 'view']],
+  // the Overview tab of each app (the figures that used to be the admin's home);
+  // each one leaves out the money it may not show
+  dresses_overview: [['dresses', 'view']],
+  academy_overview: [['academy', 'view']],
+  finance_overview: [['finance', 'view']],
+  // Finance and purchases
+  expsum: [['finance', 'view']],
+  expenses: [['finance', 'view']],
+  bulkcosts: [['finance', 'view']],
+  floats: [['finance', 'view']],
+  float: [['finance', 'view']],
+  floatsheet: [['finance', 'view']],
+  dupsalaries: [['payroll', 'full']],
+  purchases: [['purchases', 'view']],
+  vendors: [['purchases', 'approve']], // today the admin's alone; managers keep Purchases only
+  // HR and payroll
+  staff: [['hr', 'view'], ['payroll', 'view']],
+  staffmember: [['hr', 'view'], ['payroll', 'view']],
+  attlog: [['hr', 'view']],
+  attreqs: [['hr', 'approve']],
+};
+/* Pages about somebody's own work here — her salary, absences, advances, the
+   cash she holds, her hours, her check-in and the papers printed from them.
+   They have no meaning for a client, a visitor or a student, and the server
+   refuses their data to anyone who is not on the team; a typed address or an
+   old saved route used to open them half-drawn and failing. */
+const TEAM_ONLY_PAGES = ['myoverview', 'mysalary', 'myrequests', 'myadvances', 'myfloat', 'myhours', 'mycheck', 'payslip', 'attsheet'];
+function pageAllowed(page) {
+  if (!state.user) return false;
+  if (GROUPS[page]) return groupTabs(page).length > 0; // a merged screen: open if any tab is
+  const role = state.user.role;
+  const team = TEAM_ROLES.includes(role);
+  if (TEAM_ONLY_PAGES.includes(page) && !team) return false;
+  // A student checks in on her own attendance screen; the team on My day.
+  if (page === 'myattendance') return team || role === 'trainee';
+  // her course account: only a student has one
+  if (page === 'mypay') return role === 'trainee';
+  // the studio's full dress list is a team screen; a student or client who only
+  // has her own dress ('own') reaches it through My dresses instead. Somebody
+  // given the dress book on purpose (View or more) still gets the list.
+  if (page === 'dresses' && !team && !canApp('dresses', 'view')) return false;
+  // My dresses is a client's screen. A student who was a client keeps her own
+  // dress there (rights.js keeps 'own' for her on purpose), and the team is sent
+  // there by a dress notification when it lacks the dress book — so it is only
+  // closed to a visitor.
+  if (page === 'mydresses' && role === 'visitor') return false;
+  const need = PAGE_RIGHTS[page];
+  if (!need) return true;
+  return need.some(([app, lv, flag]) => canApp(app, lv)
+    && (flag !== 'money' || seesMoneyUI()) && (flag !== 'clients' || seesClientsUI()));
+}
+window.pageAllowed = pageAllowed;
+/* kept for the screens that still ask it this way */
+function isHidden(page) { return !pageAllowed(page); }
+
+/* the presets, so the menu can tell what somebody was given beyond their role */
 async function loadPerms() {
-  try { const r = await GET('/api/my-permissions'); state.hidden = new Set(r.hidden || []); }
-  catch (e) { state.hidden = new Set(); }
+  try { state.rightsMeta = await GET('/api/rights/meta'); }
+  catch (e) { state.rightsMeta = null; }
 }
 async function loadConfig() {
   try { window._cfg = await GET('/api/settings'); } catch (e) { window._cfg = window._cfg || {}; }
@@ -368,19 +604,6 @@ async function loadConfig() {
     try { const a = await GET('/api/advances'); state.hasAdvance = Array.isArray(a) && a.length > 0; } catch (e) {}
   }
 }
-function isHidden(page) {
-  if (!state.user || state.user.role === 'admin') return false;
-  const first = (NAV[state.user.role] || [])[0];
-  if (page === 'profile' || (first && page === first[0])) return false; // landing + profile always available
-  if (state.hidden.has(page)) return true;
-  // A merged screen goes away only when everything inside it is hidden; what is
-  // still allowed decides which tabs appear.
-  if (GROUPS[page]) {
-    return !GROUPS[page].tabs.some(([k, l, ic, roles]) => roles.includes(state.user.role) && !state.hidden.has(k));
-  }
-  return false;
-}
-
 /* ---------- boot ---------- */
 async function boot() {
   const invite = new URLSearchParams(location.search).get('invite');
@@ -404,7 +627,7 @@ async function boot() {
     navigator.serviceWorker.register('/sw.js').then((reg) => { try { reg.update(); } catch (e) {} }).catch(() => {});
   }
 }
-const APP_VERSION = 'v219';
+const APP_VERSION = 'v225';
 // manual escape hatch: clear caches + unregister SW + hard reload
 window.forceUpdate = async () => {
   try { if ('caches' in window) { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } } catch (e) {}
@@ -426,11 +649,11 @@ async function renderInvite(token) {
       <button class="btn" style="margin-top:14px" onclick="location.href='/'">Go to sign in</button>`);
   }
   shell(`<div style="text-align:start">
-      <p class="hint" style="text-align:center;margin:0 0 18px">Welcome, <b>${esc(who.name)}</b> — choose a password and your dress is waiting for you.</p>
+      <p class="hint" style="text-align:center;margin:0 0 18px">Welcome, <b>${esc(who.name)}</b> — ${{ customer: 'choose a password and your dress is waiting for you.', trainee: 'choose a password to open your classroom.' }[who.role] || 'choose a password to sign in.'}</p>
       <label>Your email</label>
       <input value="${esc(who.email || '')}" readonly />
       <label>Choose a password</label>
-      <input id="ivPass" type="password" placeholder="at least 6 characters" autocomplete="new-password" />
+      <input id="ivPass" type="password" placeholder="at least 8 characters" autocomplete="new-password" />
       <label>Type it again</label>
       <input id="ivPass2" type="password" autocomplete="new-password" />
       <div class="err hidden" id="ivErr"></div>
@@ -439,7 +662,7 @@ async function renderInvite(token) {
   $('#ivBtn').onclick = async () => {
     const a = $('#ivPass').value, b = $('#ivPass2').value, err = $('#ivErr');
     const fail = (m) => { err.textContent = m; err.classList.remove('hidden'); };
-    if (a.length < 6) return fail('Choose a password of at least 6 characters');
+    if (a.length < 8) return fail('Choose a password of at least 8 characters');
     if (a !== b) return fail('The two passwords are not the same');
     const btn = $('#ivBtn'); btn.disabled = true; btn.textContent = 'Just a moment…';
     try {
@@ -488,8 +711,8 @@ function renderAuth(mode) {
       <label>Email</label>
       <input name="email" type="email" placeholder="you@email.com" required />
       <label>Password</label>
-      <input name="password" type="password" placeholder="••••••" required />
-      ${isReg ? '<p class="hint" style="margin-top:12px">Use the email the studio has for you and you go straight to your own pages. Any other email joins as a visitor.</p>' : ''}
+      <input name="password" type="password" placeholder="••••••" required ${isReg ? 'minlength="8" autocomplete="new-password"' : 'autocomplete="current-password"'} />
+      ${isReg ? '<p class="hint" style="margin-top:12px">At least 8 characters. If the studio added you, open the invite link they sent you instead. Any other email joins as a visitor.</p>' : ''}
       <div class="err hidden" id="authErr"></div>
       <button class="btn" style="margin-top:18px" type="submit">${isReg ? 'Create account' : 'Sign in'}</button>
     </form>
@@ -566,183 +789,351 @@ window.otpVerify = async () => {
 
 /* ---------- app shell ---------- */
 
-/* Screens that belong together share one line in the menu and sit side by side
-   as tabs. The pages themselves are untouched — they are simply drawn inside
-   the screen named here, which carries the heading for them.
-   Each tab says which roles it is for; a role sees only its own. */
+/* ---------- the apps ----------
+   The first screen is a grid of apps, like Odoo: each app is one of the screens
+   below, with its own menu as a row of tabs along the top. The pages themselves
+   are untouched — they are simply drawn inside the app named here, which carries
+   the heading for them. A tab shows for whoever has the right its page needs
+   (PAGE_RIGHTS); an app shows when at least one of its tabs does.
+   Some group keys carry an app_ prefix because the plain word is already the
+   name of a page (`dresses` is the list, `finance` the academy's fee sheet,
+   `purchases` the invoices) and every old page key has to keep working. */
+const TEAM_ROLES = ['admin', 'manager', 'staff'];
 const GROUPS = {
+  app_dresses: {
+    title: 'Dresses', icon: '👗', color: '#fde3ec',
+    need: [['dresses', 'view']],
+    tabs: [
+      ['dresses_overview', 'Overview', '📈'],
+      ['dresses', 'All dresses', '👗'],
+      ['openwork', 'Open work', '🧵'],
+      ['owed', 'Owed', '⏳'],
+      // the price against every cost, dress by dress (the old 'dressprofit'
+      // page name still opens it, so links already sent keep working)
+      ['sales', 'Profit', '📈'],
+      ['collections', 'Collections', '💵'],
+    ],
+  },
   academy: {
-    title: 'Academy', icon: '🎓',
+    title: 'Academy', icon: '🎓', color: '#efe3fd',
+    // Courses alone is also a student's screen; inside Academy it needs the academy
+    need: [['academy', 'view']],
     tabs: [
-      ['students', 'Students', '👩‍🎓', ['admin', 'manager', 'staff']],
-      ['finance', 'Payments', '💳', ['admin', 'manager']],
-      ['rounds', 'Rounds', '🗓', ['admin', 'manager']],
-      ['courses', 'Courses', '🎬', ['admin', 'manager', 'staff']],
-    ],
-  },
-  spending: {
-    title: 'Spending', icon: '💸',
-    tabs: [
-      ['expsum', 'Expenses', '💰', ['admin']],
-      ['purchases', 'Purchases', '🧾', ['admin', 'manager']],
-      ['expenses', 'Studio costs', '🏠', ['admin']],
-      ['floats', 'Cash with staff', '🧰', ['admin']],
-      ['vendors', 'Vendors', '🏬', ['admin']],
-    ],
-  },
-  me: {
-    title: 'My record', icon: '🧾',
-    tabs: [
-      ['myoverview', 'Overview', '👤', ['staff', 'manager']],
-      ['mysalary', 'Salary', '💵', ['staff', 'manager']],
-      ['myrequests', 'Absences', '🗂', ['staff', 'manager']],
-      ['myadvances', 'Advances', '💵', ['staff', 'manager'], () => !!state.hasAdvance],
-      ['myfloat', 'Cash I hold', '🧰', ['staff', 'manager'], () => !!state.hasFloat],
-      ['myattendance', 'Attendance', '🕒', ['staff', 'manager']],
+      ['academy_overview', 'Overview', '📈'],
+      ['students', 'Students', '👩‍🎓'],
+      ['finance', 'Payments', '💳'],
+      ['rounds', 'Rounds', '🗓'],
+      ['courses', 'Courses', '🎬'],
     ],
   },
   classroom: {
-    title: 'Classroom', icon: '📚',
+    title: 'Classroom', icon: '📚', color: '#e3effd',
     tabs: [
-      ['homework', 'Tasks', '✎', ['admin', 'trainee']],
-      ['quizzes', 'Quizzes', '📝', ['admin', 'trainee']],
-      ['notes', 'Notes', '📌', ['admin', 'trainee']],
+      ['homework', 'Tasks', '✎'],
+      ['quizzes', 'Quizzes', '📝'],
+      ['notes', 'Notes', '📌'],
+    ],
+  },
+  hr: {
+    title: 'HR', icon: '🧑‍🤝‍🧑', color: '#e3f7ec',
+    // Staff also opens on Payroll alone; HR itself is for whoever has HR
+    need: [['hr', 'view']],
+    tabs: [
+      ['staff', 'Staff', '💼'],
+      ['attlog', 'Attendance log', '🕒'],
+      ['attreqs', 'Attendance requests', '🙋'],
+      // here too (it needs payroll Full), so Payroll, whose only other tab is
+      // this same Staff list, folds away for whoever also has HR
+      ['dupsalaries', 'Duplicate salaries', '⚠'],
+    ],
+  },
+  payroll: {
+    title: 'Payroll', icon: '💵', color: '#fff1d9',
+    // the salaries are read on each staff member's record, so for somebody who
+    // also has HR this would be a second icon opening the same list — it only
+    // shows when it holds something HR does not
+    dedupe: true,
+    need: [['payroll', 'view']],
+    tabs: [
+      ['staff', 'Salaries', '💵'],
+      ['dupsalaries', 'Duplicate salaries', '⚠'],
+    ],
+  },
+  app_finance: {
+    title: 'Finance', icon: '📊', color: '#fde6e3',
+    tabs: [
+      ['finance_overview', 'Overview', '📈'],
+      ['expsum', 'Expenses', '💰'],
+      ['expenses', 'Studio costs', '🏠'],
+      ['floats', 'Cash with staff', '🧰'],
+      ['bulkcosts', 'Bulk costs', '📦'],
+    ],
+  },
+  app_purchases: {
+    title: 'Purchases', icon: '🛒', color: '#e9f3e0',
+    tabs: [
+      ['purchases', 'Purchases', '🧾'],
+      ['vendors', 'Vendors', '🏬'],
+    ],
+  },
+  feed: {
+    title: 'Feed', icon: '✦', color: '#f3e3fd',
+    tabs: [
+      ['dalia', 'Dalia Bassel', '✦'],
+      ['about', 'About', 'ℹ'],
+    ],
+  },
+  me: {
+    title: 'Me', icon: '🧾', color: '#f6e6f0',
+    roles: TEAM_ROLES,
+    tabs: [
+      ['myoverview', 'Overview', '👤'],
+      ['mysalary', 'Salary', '💵'],
+      ['myrequests', 'Absences', '🗂'],
+      ['myadvances', 'Advances', '💵', () => !!state.hasAdvance],
+      ['myfloat', 'Cash I hold', '🧰', () => !!state.hasFloat],
+      ['myattendance', 'Attendance', '🕒'],
+      // the hours she spent on each dress (Log my hours); only for whoever can see the dress book
+      ['myhours', 'My hours', '🧵'],
+    ],
+  },
+  // The old Spending screen. It is no longer an app of its own: go('spending')
+  // opens Finance or Purchases, whichever the person has (see goAlias). Kept
+  // here so groupTab('spending', …) and anything reading it still find it.
+  spending: {
+    title: 'Spending', icon: '💸', color: '#fde6e3', alias: true,
+    tabs: [
+      ['expsum', 'Expenses', '💰'],
+      ['purchases', 'Purchases', '🧾'],
+      ['expenses', 'Studio costs', '🏠'],
+      ['floats', 'Cash with staff', '🧰'],
+      ['vendors', 'Vendors', '🏬'],
     ],
   },
 };
+/* Icons on the home screen that are a single page rather than an app */
+const APP_TILES = {
+  mydresses: { title: 'My dresses', icon: '👗', color: '#fde3ec' },
+  courses: { title: 'Courses', icon: '🎬', color: '#efe3fd' },
+  mypay: { title: 'My account', icon: '💳', color: '#fff1d9' },
+  myattendance: { title: 'Attendance', icon: '🕒', color: '#e3f7ec' },
+  messages: { title: 'Messages', icon: '💬', color: '#e0f4f6' }, // chats, or Help for the rest
+  members: { title: 'Members', icon: '👥', color: '#e6eaf0' },
+  config: { title: 'Settings', icon: '⚙️', color: '#ece9e4' },
+  about: { title: 'About', icon: 'ℹ', color: '#ece9e4' },
+};
+/* The order of the icons: the person's working apps first, then the rest */
+const TEAM_APPS = ['app_dresses', 'academy', 'classroom', 'hr', 'payroll', 'app_finance', 'app_purchases'];
+const APP_ORDER = {
+  team: [...TEAM_APPS, 'feed', 'messages', 'members', 'config', 'me'],
+  trainee: ['classroom', 'courses', 'mypay', 'myattendance', 'feed', 'messages', 'about'],
+  customer: ['mydresses', 'messages', 'feed', 'about'],
+  visitor: ['feed', 'messages', 'about'],
+};
 
-/* the tabs of one merged screen that this user may actually open */
+/* the tabs of one app that this person may actually open */
 function groupTabs(key) {
   const g = GROUPS[key];
   if (!g || !state.user) return [];
+  if (g.roles && !g.roles.includes(state.user.role)) return [];
+  if (g.need && !g.need.some(([app, lv]) => canApp(app, lv))) return [];
   // a tab may also carry a condition: petty cash is not a screen somebody who
-  // has never been handed any should have to look at
-  return g.tabs.filter(([k, l, ic, roles, when]) =>
-    roles.includes(state.user.role) && !isHidden(k) && (typeof when !== 'function' || when()));
+  // has never been handed any should have to look at.
+  return g.tabs.filter(([k, l, ic, when]) => pageAllowed(k) && (typeof when !== 'function' || when()));
 }
 
-/* the merged screen a page lives in, for this user — or nothing, if it stands alone */
-function groupOf(page) {
+/* the app a page lives in, for this person — or nothing, if it stands alone
+   (a student's Courses is not inside an Academy she does not have). A page that
+   is a tab of the app already open stays in that app (Salaries in Payroll is
+   the same page as Staff in HR). */
+function groupOf(page, prefer) {
   if (!state.user || GROUPS[page]) return null;
-  const mine = NAV[state.user.role] || [];
+  if (prefer && GROUPS[prefer] && groupTabs(prefer).some(([k]) => k === page)) return prefer;
+  // a page with its own icon on her home stands alone when opened from outside
+  // its app: the About icon is About, not the Feed app left stuck on its About tab
+  if (state.nav.some(([k]) => k === page)) return null;
   for (const key of Object.keys(GROUPS)) {
-    if (!mine.some(([k]) => k === key)) continue;
-    if (GROUPS[key].tabs.some(([k, l, ic, roles]) => k === page && roles.includes(state.user.role))) return key;
+    if (!state.nav.some(([k]) => k === key)) continue;
+    if (groupTabs(key).some(([k]) => k === page)) return key;
   }
   return null;
 }
 
-const NAV = {
-  admin: [
-    ['home', 'Home', '⌂'],
-    ['mycheck', 'Check in / out', '🕒'],
-    ['members', 'Members', '👥'],
-    ['academy', 'Academy', '🎓'],
-    ['classroom', 'Classroom', '📚'],
-    ['dalia', 'Dalia', '✦'],
-    ['dresses', 'Dresses', '👗'],
-    ['collections', 'Collections', '💵'],
-    ['spending', 'Spending', '💸'],
-    ['staff', 'Staff', '💼'],
-    ['attreqs', 'Attendance requests', '🕒'],
-    ['config', 'Configuration', '⚙'],
-    ['about', 'About', 'ℹ'],
-  ],
-  trainee: [
-    ['home', 'Home', '⌂'],
-    ['myattendance', 'Attendance', '🕒'],
-    ['courses', 'Courses', '🎬'],
-    ['classroom', 'Classroom', '📚'],
-    ['mypay', 'Account', '💳'],
-    ['help', 'Customer service', '💬'],
-    ['dalia', 'Dalia Bassel', '✦'],
-    ['about', 'About', 'ℹ'],
-  ],
-  manager: [
-    ['home', 'Attendance', '🕒'],
-    ['dresses', 'Dresses', '👗'],
-    ['academy', 'Academy', '🎓'],
-    ['spending', 'Spending', '💸'],
-    ['me', 'My record', '🧾'],
-    ['dalia', 'Dalia Bassel', '✦'],
-    ['about', 'About', 'ℹ'],
-  ],
-  staff: [
-    ['home', 'Attendance', '🕒'],
-    ['dresses', 'Dresses', '👗'],
-    ['academy', 'Academy', '🎓'],
-    ['me', 'My record', '🧾'],
-    ['dalia', 'Dalia Bassel', '✦'],
-    ['about', 'About', 'ℹ'],
-  ],
-  customer: [
-    ['mydresses', 'My Dresses', '👗'],
-    ['help', 'Customer service', '💬'],
-    ['dalia', 'Dalia Bassel', '✦'],
-    ['about', 'About', 'ℹ'],
-  ],
-  // a visitor has no place in the academy yet — the feed, a way to reach us, and who we are
-  visitor: [
-    ['dalia', 'Dalia Bassel', '✦'],
-    ['help', 'Customer service', '💬'],
-    ['about', 'About', 'ℹ'],
-  ],
+/* the heading of an app's own screen: ⊞ back to the apps, then its icon and name.
+   groupPage (admin.js) puts it above the tabs. */
+function appHead(key) {
+  const g = GROUPS[key] || APP_TILES[key] || {};
+  return headRow(g.title || '', g.icon || '', g.color);
+}
+window.appHead = appHead;
+/* One heading row for every screen, whether it is an app with tabs or a page
+   that stands alone (My account, Profile, Notifications…): ⊞ back to the apps,
+   the icon on its soft tile, and a 20 px title that shortens rather than wraps. */
+function headRow(t, icon, color) {
+  return `<div class="app-head page-head">
+    <button type="button" class="icon-btn apps-btn" onclick="go('apps')" aria-label="Apps" title="Apps">⊞</button>
+    ${icon ? `<span class="app-head-ic" style="--c:${esc(color || '#efe3fd')}" aria-hidden="true">${esc(icon)}</span>` : ''}
+    <h2 class="app-head-t t-page">${esc(t)}</h2>
+  </div>`;
+}
+window.headRow = headRow;
+/* the icon a page that stands alone shows beside its title, when it has no
+   tile of its own on the apps screen */
+const PAGE_ICON = {
+  profile: ['👤', '#f6e6f0'], notifications: ['🔔', '#efe3fd'], mycheck: ['🕒', '#e3f7ec'],
+  permissions: ['🔐', '#ece9e4'], newdress: ['👗', '#fde3ec'], staffmember: ['💼', '#e3f7ec'],
+  round: ['🗓', '#efe3fd'], float: ['🧰', '#fde6e3'], help: ['💬', '#e0f4f6'], chats: ['💬', '#e0f4f6'],
 };
 
-/* bottom bar shows only 2 tabs; the rest live in the side drawer */
-const BOTTOM = {
-  admin: [['home', 'Home', '⌂'], ['dresses', 'Dresses', '👗'], ['collections', 'Collections', '💵'], ['academy', 'Academy', '🎓'], ['dalia', 'Dalia', '✦']],
-  manager: [['home', 'Attendance', '🕒'], ['dresses', 'Dresses', '👗'], ['academy', 'Academy', '🎓'], ['dalia', 'Dalia', '✦']],
-  trainee: [['home', 'Home', '⌂'], ['dalia', 'Dalia Bassel', '✦']],
-  staff: [['home', 'Attendance', '🕒'], ['dresses', 'Dresses', '👗'], ['academy', 'Academy', '🎓'], ['dalia', 'Dalia', '✦']],
-  customer: [['mydresses', 'My Dresses', '👗'], ['help', 'Customer service', '💬'], ['dalia', 'Dalia Bassel', '✦']],
-  visitor: [['dalia', 'Dalia Bassel', '✦'], ['help', 'Customer service', '💬'], ['about', 'About', 'ℹ']],
-};
+const isTeam = () => !!(state.user && TEAM_ROLES.includes(state.user.role));
+/* the name an icon goes by for this person */
+function appLabel(key) {
+  if (key === 'messages') return pageAllowed('chats') ? 'Messages' : 'Help';
+  return (GROUPS[key] || APP_TILES[key] || {}).title || key;
+}
+function appIcon(key) { return (GROUPS[key] || APP_TILES[key] || {}).icon || '•'; }
+/* can this person open this icon? */
+function appVisible(key) {
+  if (key === 'messages') return pageAllowed('chats') || pageAllowed('help');
+  const g = GROUPS[key];
+  if (g) return !g.alias && groupTabs(key).length > 0;
+  return !!PAGES[key] && pageAllowed(key);
+}
+/* every icon this person gets, in order */
+function homeApps() {
+  const r = state.user.role;
+  let order;
+  if (TEAM_ROLES.includes(r)) order = APP_ORDER.team.slice();
+  else {
+    order = (APP_ORDER[r] || APP_ORDER.visitor).slice();
+    // somebody given more than her role has (a student handed Dresses) gets
+    // those apps too, before the feed
+    const extra = TEAM_APPS.filter((k) => !order.includes(k));
+    let at = order.indexOf('feed');
+    if (at < 0) at = order.length;
+    order.splice(at, 0, ...extra);
+  }
+  const out = [];
+  for (const k of order) {
+    if (!appVisible(k)) continue;
+    // Payroll beside HR: shown only if it holds a tab no earlier app already has
+    if (GROUPS[k] && GROUPS[k].dedupe) {
+      const seen = new Set();
+      out.forEach((o) => { if (GROUPS[o]) groupTabs(o).forEach(([t]) => seen.add(t)); });
+      if (groupTabs(k).every(([t]) => seen.has(t))) continue;
+    }
+    out.push(k);
+  }
+  return out;
+}
+
+/* The four buttons along the bottom: Apps · Check in (or her dresses, or the
+   feed) · Messages · Me */
+function bottomItems() {
+  const r = state.user.role;
+  const team = isTeam();
+  const second = team ? ['mycheck', 'Check in', '🕒']
+    : r === 'trainee' ? ['myattendance', 'Check in', '🕒']
+      : r === 'customer' ? ['mydresses', 'My dresses', '👗']
+        : ['feed', 'Feed', '✦'];
+  const items = [
+    ['apps', 'Apps', '⊞'],
+    second,
+    ['messages', appLabel('messages'), '💬'],
+    team ? ['me', 'Me', '👤'] : ['profile', 'Me', '👤'],
+  ];
+  return items.filter(([k]) => k === 'apps' || k === 'profile' || (k === 'messages' ? appVisible(k) : (pageAllowed(k) && (PAGES[k] || GROUPS[k]))));
+}
+/* light up the bottom button for the screen that is open; inside any other app
+   that is Apps */
+function markBottom() {
+  const btns = [...document.querySelectorAll('#nav button')];
+  if (!btns.length) return;
+  const keys = btns.map((b) => b.dataset.p);
+  let on = state.page;
+  if (on === 'chats' || on === 'help' || on === 'chat') on = 'messages';
+  if (on === 'profile' && keys.includes('me')) on = 'me';
+  if (on === 'dalia' && keys.includes('feed')) on = 'feed';
+  if (!keys.includes(on)) on = 'apps';
+  btns.forEach((b) => b.classList.toggle('active', b.dataset.p === on));
+}
+
+/* Old names that are not a screen of their own any more */
+function goAlias(page) {
+  if (page === 'home') return 'apps';
+  // the Profit tab used to be its own page next to Sales; they are one now
+  if (page === 'dressprofit') return 'sales';
+  if (page === 'messages') return pageAllowed('chats') ? 'chats' : 'help';
+  if (page === 'spending') {
+    // already in Finance or Purchases (a month picked on the Expenses tab): stay
+    if ((state.page === 'app_finance' || state.page === 'app_purchases') && groupTabs(state.page).length) return state.page;
+    const t = state.groupTab.spending;
+    if (t && groupOf(t)) return t;
+    if (groupTabs('app_finance').length) return 'app_finance';
+    if (groupTabs('app_purchases').length) return 'app_purchases';
+  }
+  return page;
+}
 
 function renderApp() {
   const u = state.user;
-  state.nav = (NAV[u.role] || NAV.trainee).filter(([k]) => !isHidden(k));
+  // The menu is the list of apps; every app key is in it so groupOf finds the
+  // app a page lives in. Apps itself is first: it is the start.
+  state.nav = [['apps', 'Apps', '⊞'], ...homeApps().map((k) => [k, appLabel(k), appIcon(k)])];
+  const bottom = bottomItems();
   state.stack = []; state.page = null;
   try { history.replaceState({ root: true }, ''); } catch (e) {}
   document.body.innerHTML = `
     <div class="app">
       <div class="topbar">
-        <button class="back-btn" id="backBtn" onclick="goBack()" aria-label="Back" style="display:none">‹</button>
-        <div class="logo" onclick="openDrawer()" style="cursor:pointer">DB</div>
+        <button class="icon-btn back-btn" id="backBtn" onclick="goBack()" aria-label="Back" title="Back" style="display:none">‹</button>
+        <div class="logo" onclick="go('profile')" role="button" tabindex="0" aria-label="My profile" title="My profile" style="cursor:pointer">DB</div>
         <h1>Dalia Bassel</h1>
-        <button class="bell-btn" onclick="go('notifications')" aria-label="Notifications">${bellIcon()}<span class="bell-badge" id="bellBadge" style="display:none">0</span></button>
-        <button class="profile-btn" onclick="openDrawer()" aria-label="${esc(u.name)}">
+        <button class="icon-btn bell-btn" onclick="go('notifications')" aria-label="Notifications" title="Notifications">${bellIcon()}<span class="bell-badge" id="bellBadge" style="display:none">0</span></button>
+        <button class="profile-btn" onclick="go('profile')" aria-label="${esc(u.name)}" title="${esc(u.name)}">
           <span class="who">${esc(u.name)}<br><span class="muted">${roleLabel(u.role)}</span></span>
           ${avatarHtml(u, 'pav')}
         </button>
       </div>
       <div class="content" id="content"><div class="spinner"></div></div>
     </div>
-    <div class="bottomnav bn${((BOTTOM[u.role] || state.nav).filter(([k]) => !isHidden(k))).length}" id="nav">
-      ${(BOTTOM[u.role] || state.nav).filter(([k]) => !isHidden(k)).map(([k, l, ic]) => `<button data-p="${k}"><span class="ic">${ic}</span>${l}</button>`).join('')}
+    <div class="bottomnav bn4 bn-apps" id="nav">
+      ${bottom.map(([k, l, ic]) => `<button data-p="${esc(k)}"><span class="ic">${ic}</span>${esc(l)}</button>`).join('')}
     </div>`;
   $('#nav').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) go(b.dataset.p); });
-  // restore the last screen after a refresh (so reload keeps you where you were)
-  // default landing = the Dalia feed (falls back to the first nav item)
-  let start = state.nav.some(([k]) => k === 'dalia') && !isHidden('dalia') ? 'dalia' : state.nav[0][0];
-  if (window._forceStart && state.nav.some(([k]) => k === window._forceStart)) { start = window._forceStart; window._forceStart = null; }
+  // the start for everybody is the apps
+  let start = 'apps';
+  const canOpen = (p) => p && (PAGES[p] || GROUPS[p]) && (state.nav.some(([k]) => k === p) || groupOf(p));
+  if (window._forceStart && (canOpen(window._forceStart) || (PAGES[window._forceStart] && pageAllowed(window._forceStart)))) start = window._forceStart;
+  window._forceStart = null;
   // ?page=… so a screen already rewritten can hand somebody back to one that is
   // not yet, and land her on it rather than wherever she happened to be last.
+  // /next still links with the old names (home, spending, messages) and with
+  // screens that are no app's tab (mycheck, notifications), so resolve the name
+  // first and accept any screen she may open. A detail page needs its id, which
+  // a link cannot carry, so those are left out.
+  let asked = null;
   try {
-    const asked = new URLSearchParams(location.search).get('page');
-    if (asked && PAGES[asked] && state.nav.some(([k]) => k === asked)) {
-      start = asked;
-      history.replaceState({ root: true }, '', location.pathname);
+    const raw = new URLSearchParams(location.search).get('page');
+    const a = raw ? goAlias(raw) : null;
+    if (a && (canOpen(a) || (PAGES[a] && !['round', 'staffmember', 'dress', 'float', 'chat'].includes(a) && pageAllowed(a)))) {
+      start = a; asked = a;
     }
+    // the query goes either way: a refused page must not be asked again on reload
+    if (raw) history.replaceState({ root: true }, '', location.pathname);
   } catch (e) { /* a browser that will not give up its query is no reason to fail */ }
-  try {
+  // restore the last screen after a refresh (so reload keeps you where you were)
+  if (!asked && start === 'apps') try {
     const route = JSON.parse(localStorage.getItem('dalia_route') || 'null');
-    if (route && route.page && PAGES[route.page]) {
-      const inNav = state.nav.some(([k]) => k === route.page);
-      const detailOK = ((route.page === 'round' && route.roundId) || (route.page === 'staffmember' && route.staffId)) && ['admin', 'manager'].includes(u.role);
-      if (inNav || detailOK || route.page === 'profile') {
+    if (route && route.page && (PAGES[route.page] || GROUPS[route.page])) {
+      const detailOK = ((route.page === 'round' && route.roundId) || (route.page === 'staffmember' && route.staffId)) && pageAllowed(route.page);
+      // help and chats are what the Messages icon opens, so they are never in nav
+      // themselves; a reload there must keep her in the conversation list
+      const ownOK = ['profile', 'mycheck', 'myattendance', 'help', 'chats', 'notifications'].includes(route.page) && pageAllowed(route.page);
+      if (canOpen(route.page) || detailOK || ownOK) {
         window._roundId = route.roundId; window._roundTab = route.roundTab;
         window._staffId = route.staffId; window._staffTab2 = route.staffTab2;
+        if (route.grpTab && GROUPS[route.page]) state.groupTab[route.page] = route.grpTab;
         start = route.page;
       }
     }
@@ -768,19 +1159,10 @@ function avatarHtml(u, cls) {
     : `<span class="${c}">${esc(initials(u && u.name))}</span>`;
 }
 window.avatarHtml = avatarHtml;
-function openDrawer() {
-  const profileItem = `<button class="draw-item ${state.page === 'profile' ? 'active' : ''}" onclick="closeDrawer();go('profile')"><span class="ic">👤</span>My Profile</button>`;
-  const items = profileItem + state.nav.map(([k, l, ic]) =>
-    `<button class="draw-item ${state.page === k ? 'active' : ''}" onclick="closeDrawer();go('${k}')"><span class="ic">${ic}</span>${l}</button>`).join('');
-  const d = ensureEl('drawer-root');
-  d.innerHTML = `<div class="drawer-back" onclick="if(event.target===this)closeDrawer()"><div class="drawer">
-    <div class="drawer-head" style="cursor:pointer" onclick="closeDrawer();go('profile')"><div class="logo">DB</div>
-      <div><div class="dn">${esc(state.user.name)}</div><div class="dr">${roleLabel(state.user.role)}</div></div></div>
-    <div class="drawer-nav">${items}</div>
-    ${appInstalled() ? '' : '<button class="btn sec" style="margin-top:14px" onclick="closeDrawer();installApp()">📲 Install app</button>'}
-    <button class="btn sec" style="margin-top:8px" onclick="logout()">Sign out</button>
-    <div style="margin-top:14px;text-align:center;font-size:12px;color:var(--muted)">Version ${APP_VERSION} · <a href="#" onclick="forceUpdate();return false" style="font-weight:700">Update now</a></div></div></div>`;
-}
+/* The side drawer is gone: what it held is the apps grid, and My Profile
+   carries the rest (install, sign out, version). Kept as a name so an old
+   onclick still lands somewhere sensible. */
+function openDrawer() { go('profile'); }
 /* ---- PWA install ---- */
 let _deferredPrompt = null;
 function appInstalled() { return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true; }
@@ -811,29 +1193,65 @@ window.installApp = async () => {
 };
 function closeDrawer() { const d = document.getElementById('drawer-root'); if (d) d.innerHTML = ''; }
 window.openDrawer = openDrawer; window.closeDrawer = closeDrawer;
-async function logout() { try { await POST('/api/logout'); } catch (e) {} try { localStorage.removeItem('dalia_route'); } catch (e) {} state.user = null; renderAuth(); }
+async function logout() { try { await POST('/api/logout'); } catch (e) {}
+  // photos seen while signed in must not stay on a shared phone
+  try { if (window.caches) await caches.delete('dalia-img'); } catch (e) {} try { localStorage.removeItem('dalia_route'); } catch (e) {} state.user = null; renderAuth(); }
 window.logout = logout;
 
 /* A row of tabs or chips wider than the phone should never open with the one you
    are on hidden off the edge. Only the row is moved, never the page under it. */
 function showActiveChip(root) {
-  (root || document).querySelectorAll('.filters, .dtabs').forEach((row) => {
-    const on = row.querySelector('.chip.active, .dtab.on');
-    if (!on || row.scrollWidth <= row.clientWidth + 4) return;
-    row.scrollLeft = Math.max(0, on.offsetLeft - (row.clientWidth - on.offsetWidth) / 2);
+  // .at-wrap is the attendance sheet's scroller: a wide sheet like the others
+  (root || document).querySelectorAll('.filters, .dtabs, .tbl-wrap, .at-wrap').forEach((row) => {
+    const on = row.classList.contains('tbl-wrap') || row.classList.contains('at-wrap') ? null : row.querySelector('.chip.active, .chip.on, .dtab.on');
+    if (on && row.scrollWidth > row.clientWidth + 4) {
+      // measured against the row itself: offsetLeft counts from whichever
+      // ancestor is positioned, which left the chosen tab under the fade
+      const x = on.getBoundingClientRect().left - row.getBoundingClientRect().left + row.scrollLeft;
+      row.scrollLeft = Math.max(0, x - (row.clientWidth - on.offsetWidth) / 2);
+    }
+    edgeFade(row);
   });
+}
+/* A strip that runs off the edge fades out there, so it is plain there is more
+   to slide to; the fade goes once the end is reached (or if it all fits). The
+   start fades the same way once tabs have slid off the left, so "rk" or
+   "dio costs" read as "slide back", not as a broken strip. */
+function edgeFade(row) {
+  const set = () => {
+    const wide = row.scrollWidth > row.clientWidth + 4;
+    row.classList.toggle('fade-end', wide && row.scrollLeft + row.clientWidth < row.scrollWidth - 4);
+    row.classList.toggle('fade-start', wide && row.scrollLeft > 4);
+  };
+  set();
+  // once more after the layout has settled (fonts, pictures), so the fades
+  // match where the row really ended up
+  requestAnimationFrame(set);
+  if (!row._fadeOn) { row._fadeOn = true; row.addEventListener('scroll', set, { passive: true }); }
 }
 window.showActiveChip = showActiveChip;
 
 function persistRoute() {
-  try { localStorage.setItem('dalia_route', JSON.stringify({ page: state.page, roundId: window._roundId, roundTab: window._roundTab, staffId: window._staffId, staffTab2: window._staffTab2 })); } catch (e) {}
+  try { localStorage.setItem('dalia_route', JSON.stringify({ page: state.page, grpTab: GROUPS[state.page] ? state.groupTab[state.page] : undefined, roundId: window._roundId, roundTab: window._roundTab, staffId: window._staffId, staffTab2: window._staffTab2 })); } catch (e) {}
 }
+let navSeq = 0; // which visit is the current one
 function go(page, opts = {}) {
-  // a page that now lives inside a merged screen opens that screen on its tab,
-  // so every link and every "back to the list" still lands where it meant to
-  const grp = groupOf(page);
+  // old names (home, spending, messages) open what replaced them
+  page = goAlias(page);
+  // a page that now lives inside an app opens that app on its tab, so every
+  // link and every "back to the list" still lands where it meant to. A tab of
+  // the app already open stays in it.
+  // From a detail screen (a staff record opened from Payroll) the app she came
+  // from is the last one on the back-stack, so "back to the list" returns there
+  // rather than to whichever app happens to come first (HR).
+  // The apps grid is a fresh start, so it borrows no app from the stack.
+  const from = GROUPS[state.page] ? state.page
+    : (state.page && state.page !== 'apps' ? [...state.stack].reverse().find((k) => GROUPS[k]) : undefined);
+  const grp = groupOf(page, from);
   if (grp) { state.groupTab[grp] = page; page = grp; }
-  if (isHidden(page)) page = (NAV[state.user.role] || [])[0][0]; // blocked section -> landing
+  // opening an app is having looked at what its red number counted
+  if (state.nav.some(([k]) => k === page)) markAppSeen(page);
+  else if (page === 'chats' || page === 'help') markAppSeen('messages');
   // push the current screen onto the back-stack (skip refreshes of the same page and back navigations)
   if (!opts._back && state.page && state.page !== page) {
     state.stack.push(state.page);
@@ -842,18 +1260,53 @@ function go(page, opts = {}) {
   state.page = page;
   persistRoute();
   updateBackBtn();
-  document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.p === page));
-  const c = $('#content'); if (!c) return; c.innerHTML = '<div class="spinner"></div>'; window.scrollTo(0, 0);
-  const fn = PAGES[page];
-  if (fn) fn(c).then(() => { lazyImgs('#content'); watchVideos(c); showActiveChip(c); }).catch((e) => { c.innerHTML = `<div class="empty"><div class="em">⚠</div>${esc(e.message)}</div>`; });
-  else c.innerHTML = '<div class="empty">Coming soon</div>';
+  markBottom();
+  const host = $('#content'); if (!host) return; window.scrollTo(0, 0);
+  // Every visit draws into its own box. Tapping on before a slow page has loaded
+  // used to let that page arrive late and paint itself over the new one; now it
+  // lands in a box that is no longer on screen.
+  const seq = ++navSeq;
+  _rowActs.length = 0; // the "•••" menus of the screen being left go with it
+  const c = document.createElement('div');
+  c.className = 'page-view';
+  c.innerHTML = '<div class="spinner"></div>';
+  host.replaceChildren(c);
+  // a page this person has no right to says so, instead of half-drawing and failing
+  const fn = pageAllowed(page) ? PAGES[page] : noAccessPage;
+  if (fn) fn(c).then(() => {
+    if (seq !== navSeq) return;
+    // what the drawer used to hold sits at the foot of My Profile; portal.js
+    // puts it there, and if it has not, it is added here
+    if (page === 'profile' && !c.querySelector('.pf-extras')) c.insertAdjacentHTML('beforeend', profileExtrasHtml());
+    lazyImgs('#content'); watchVideos(c); showActiveChip(c);
+  }).catch((e) => {
+    if (seq !== navSeq) return;
+    // a page that could not load says so in red, with a way to try again — it
+    // must never look like an empty list, and never show the server's own word
+    c.innerHTML = errorBlock(e);
+  });
+  else c.innerHTML = empty('Coming soon', '🛠');
 }
 window.go = go;
 
+/* what somebody sees on a page their rights do not cover: an old link, a saved
+   route, a notification about something they no longer handle */
+async function noAccessPage(c) {
+  const home = state.nav && state.nav[0] ? state.nav[0][0] : 'profile';
+  c.innerHTML = `<div class="card no-access empty"><div class="em">🔐</div>
+    <b class="empty-h na-t">You do not have access to this page</b>
+    <div class="empty-s">Your rights do not include it. If you need it for your work, ask the studio to add it.</div>
+    <div class="empty-act"><button class="btn sec sm" onclick="go(${jsq(home)})">Back to the start</button></div></div>`;
+}
+
 function updateBackBtn() {
-  // always visible on every screen; on the first screen it simply returns Home
+  // On the first screen with nothing behind it there is nowhere to go back to,
+  // so it steps aside — keeping its place, so the header does not jump.
   const b = document.getElementById('backBtn');
-  if (b) b.style.display = 'flex';
+  if (!b) return;
+  b.style.display = 'flex';
+  const atStart = !state.stack.length && state.nav && state.nav[0] && state.page === state.nav[0][0];
+  b.style.visibility = atStart ? 'hidden' : '';
 }
 function goBack() {
   if (state.stack.length) history.back();
@@ -878,8 +1331,182 @@ window.liveSearch = (q, sel) => {
   box.querySelectorAll('[data-name]').forEach((el) => { el.style.display = el.dataset.name.includes(t) ? '' : 'none'; });
 };
 
-function title(t, icon) { return `<div class="page-title">${icon || ''} ${esc(t)}</div>`; }
-function empty(msg, em = '—') { return `<div class="empty"><div class="em">${em}</div>${esc(msg)}</div>`; }
+/* A page's heading. On its own the page gets the same head row as an app (⊞,
+   its icon, the title at the one page-title size), so a page opened straight
+   from the apps looks like one opened inside an app. Inside an app the app's
+   own head is already above it, so only a plain section title is drawn. */
+function title(t, icon) {
+  if (window._inGroup) return `<div class="page-title">${icon ? esc(icon) + ' ' : ''}${esc(t)}</div>`;
+  const tile = APP_TILES[state.page] || GROUPS[state.page] || null;
+  const own = PAGE_ICON[state.page];
+  const ic = icon || (tile && tile.icon) || (own && own[0]) || '';
+  const color = (tile && tile.color) || (own && own[1]) || '#efe3fd';
+  return headRow(t, ic, color);
+}
+/* The empty-list block: an icon on a soft rounded square, a bold line, and an
+   optional hint under it. It spans the full width even inside a grid.
+     empty('No tasks yet', '✏️')                         — full page
+     empty('No tasks yet', '✏️', 'Homework shows here')  — with a hint
+     empty('No payments yet', '💳', { sm: true })        — compact, in a card or sheet
+     empty(msg, icon, { hint, sm, action })              — action = button HTML
+   The server's bare "forbidden" is never shown as the line (see plainError). */
+function empty(msg, em, opts) {
+  const o = typeof opts === 'string' ? (opts === 'sm' ? { sm: true } : { hint: opts }) : (opts || {});
+  const icon = em == null || em === '' || em === '—' ? '📭' : em;
+  const line = /^(forbidden|unauthori[sz]ed)$/i.test(String(msg || '').trim()) ? plainError(msg) : msg;
+  return `<div class="empty${o.sm ? ' sm' : ''}"><div class="em" aria-hidden="true">${icon}</div><b class="empty-h">${esc(line)}</b>`
+    + `${o.hint ? `<div class="empty-s">${esc(o.hint)}</div>` : ''}${o.action ? `<div class="empty-act">${o.action}</div>` : ''}</div>`;
+}
+const emptyBlock = (msg, opts = {}) => empty(msg, opts.icon, opts);
+/* "Could not load" — a red box with what went wrong in plain words and a Try
+   again button that runs the page again. Never the same look as "empty".
+   `retry` is the onclick code; by default it reloads the page that is open. */
+function errorBlock(e, retry) {
+  return `<div class="load-error" role="alert"><span class="le-ic" aria-hidden="true">⚠️</span>`
+    + `<span class="le-t">${esc(plainError(e))}</span>`
+    + `<button type="button" class="btn sec sm" onclick="${retry || 'go(state.page)'}">Try again</button></div>`;
+}
+window.empty = empty; window.emptyBlock = emptyBlock; window.errorBlock = errorBlock; window.title = title;
+
+/* ---------- shared pieces every screen draws the same way (step 6) ----------
+   Wherever one of these takes code to run (onclick, onchange, more, retry…),
+   the code goes into the attribute just as it is — the same as writing
+   onclick="…" by hand — so a text value inside it goes through jsq(), and a
+   number through Number(). Labels and titles are escaped here. */
+/* A round 40 px button holding only an icon. `label` is what a screen reader
+   says and what shows on a long press, so every icon gets one. */
+function iconBtn(glyph, label, onclick, cls) {
+  return `<button type="button" class="icon-btn${cls ? ' ' + esc(cls) : ''}" onclick="${onclick}" aria-label="${esc(label)}" title="${esc(label)}">${glyph}</button>`;
+}
+/* A status word as a small coloured pill: kind is ok, warn, bad or muted.
+   The pill is written in sentence case, not capitals: a pill often carries a
+   length of time ("Late 1h 35m"), and capitals turned that into "1H 35M",
+   unlike every other duration on the screen. A word sent in lower case
+   ("overdue") gets its first letter raised here instead. */
+function pillHtml(text, kind) {
+  const k = ['ok', 'warn', 'bad', 'muted'].includes(kind) ? kind : 'muted';
+  const t = String(text == null ? '' : text);
+  return `<span class="pill ${k}">${esc(t.charAt(0).toUpperCase() + t.slice(1))}</span>`;
+}
+/* Section tabs inside a screen: one sliding row, 40 px tall, icon + label.
+   tabs = [[key, label, icon], …]; fn is the name of the global function that
+   is called with the key, e.g. tabsBar(tabs, tab, 'finTab'). */
+function tabsBar(tabs, current, fn, cls) {
+  return `<div class="dtabs${cls ? ' ' + esc(cls) : ''}" role="tablist">${tabs.map(([k, l, ic]) => `<button type="button" role="tab" aria-selected="${k === current}" class="dtab${k === current ? ' on' : ''}" onclick="${fn}(${jsq(k)})">`
+    + `${ic ? `<span class="dtab-ic" aria-hidden="true">${ic}</span>` : ''}${esc(l)}</button>`).join('')}</div>`;
+}
+/* Filter chips: small, outlined, the chosen one filled dark. Same call shape
+   as tabsBar; items = [[key, label], …]. */
+function chipsBar(items, current, fn, cls) {
+  return `<div class="filters${cls ? ' ' + esc(cls) : ''}">${items.map(([k, l]) => `<button type="button" class="chip${k === current ? ' active' : ''}" aria-pressed="${k === current}" onclick="${fn}(${jsq(k)})">${esc(l)}</button>`).join('')}</div>`;
+}
+/* The one "⚙ Filter" chip that opens a sheet of the less used choices; it
+   shows how many are switched on, and looks chosen while any is. */
+function filterChip(label, count, onclick) {
+  const n = Number(count) || 0;
+  return `<button type="button" class="chip chip-f${n ? ' has' : ''}" onclick="${onclick}">${esc(label || '⚙ Filter')}${n ? ` <span class="ct">${n}</span>` : ''}</button>`;
+}
+/* A month picker that never shows "--------- ----" when nothing is picked:
+   the empty box says "Any month" instead. o = { value, onchange, placeholder,
+   id, name, min, max, chip }. onchange is the code to run, as in any onchange
+   attribute (this.value is the "YYYY-MM"). chip: true draws it as a filter
+   chip for a chip row; otherwise it is a 44 px field. */
+function monthBox(o = {}) {
+  const v = o.value || '';
+  const ph = o.placeholder || 'Any month';
+  const shown = v ? fmtMonth(v) : ph;
+  const attrs = `type="month" value="${esc(v)}"${o.id ? ` id="${esc(o.id)}"` : ''}${o.name ? ` name="${esc(o.name)}"` : ''}`
+    + `${o.min ? ` min="${esc(o.min)}"` : ''}${o.max ? ` max="${esc(o.max)}"` : ''}`
+    + ` aria-label="${esc(o.label || 'Month')}" oninput="monthBoxSync(this)" onchange="monthBoxSync(this);${o.onchange || ''}"`;
+  if (o.chip) {
+    return `<span class="chip chip-f month-chip${v ? ' has' : ''}" data-ph="${esc(ph)}"><span aria-hidden="true">📅</span> <span class="mb-v">${esc(shown)}</span>`
+      + `<input ${attrs} onclick="try{this.showPicker()}catch(e){}" /></span>`;
+  }
+  return `<div class="month-box${v ? '' : ' is-empty'}" data-ph="${esc(ph)}"><span class="mb-ic" aria-hidden="true">📅</span>`
+    + `<input ${attrs} /><span class="mb-ph" aria-hidden="true">${esc(ph)}</span></div>`;
+}
+window.monthBoxSync = (el) => {
+  const box = el && el.closest('.month-box, .month-chip');
+  if (!box) return;
+  box.classList.toggle('is-empty', !el.value);
+  box.classList.toggle('has', !!el.value);
+  const v = box.querySelector('.mb-v');
+  if (v) v.textContent = el.value ? fmtMonth(el.value) : (box.dataset.ph || 'Any month');
+};
+/* The search box: one look everywhere, 44 px, 16 px text. oninput is the code
+   to run (this.value is what was typed). */
+function searchBox(o = {}) {
+  return `<div class="search-box"><span class="sb-ic" aria-hidden="true">🔍</span><input type="search" enterkeyhint="search" autocomplete="off"`
+    + `${o.id ? ` id="${esc(o.id)}"` : ''} value="${esc(o.value || '')}" placeholder="${esc(o.placeholder || 'Search…')}" aria-label="${esc(o.placeholder || 'Search')}"`
+    + `${o.oninput ? ` oninput="${o.oninput}"` : ''} /></div>`;
+}
+/* One list row. o = {
+     pic: image URL (36 px, rounded, lazy) — or icon: an emoji/initials — or avatar: ready HTML
+     title (text), sub (HTML — escape what goes in it), titleHtml (HTML instead of title)
+     amount (HTML, e.g. money(x)), amountSub (HTML), amountCls ('ok' | 'bad' | …)
+     onclick (code: the whole row opens it, and gets a ›)
+     more (code for a "•••" button that opens the row's actions; or actions: [...]
+       to have it open actionSheet(actions) — see below)
+     end (extra HTML at the end, e.g. one small button), cls, attrs (raw attributes) }
+   Long names shorten with "…" on one line; the amount never wraps. */
+const _rowActs = [];
+function listRow(o = {}) {
+  const pic = o.avatar ? o.avatar
+    : o.pic ? `<span class="lr-pic"><img src="${esc(mediaUrl(o.pic))}" alt="" loading="lazy" decoding="async"/></span>`
+      : o.icon != null && o.icon !== '' ? `<span class="lr-pic">${esc(o.icon)}</span>` : '';
+  const t = o.titleHtml != null ? o.titleHtml : esc(o.title || '');
+  const amt = o.amount != null && o.amount !== ''
+    ? `<div class="lr-amt${o.amountCls ? ' ' + esc(o.amountCls) : ''}">${o.amount}${o.amountSub ? `<small>${o.amountSub}</small>` : ''}</div>` : '';
+  let more = '';
+  if (o.actions && o.actions.length) {
+    const i = _rowActs.push(o.actions) - 1;
+    more = `<button type="button" class="icon-btn plain lr-more" onclick="event.stopPropagation();rowActions(${i})" aria-label="More actions" title="More actions">•••</button>`;
+  } else if (o.more) {
+    more = `<button type="button" class="icon-btn plain lr-more" onclick="event.stopPropagation();${o.more}" aria-label="More actions" title="More actions">•••</button>`;
+  }
+  const open = o.onclick ? ` onclick="${o.onclick}" role="button" tabindex="0"` : '';
+  return `<div class="list-row${o.onclick ? ' tap' : ''}${o.cls ? ' ' + esc(o.cls) : ''}"${open}${o.attrs ? ' ' + o.attrs : ''}>${pic}`
+    + `<div class="lr-main"><div class="lr-t">${t}</div>${o.sub ? `<div class="lr-d">${o.sub}</div>` : ''}</div>`
+    + `${amt}${o.end || ''}${more}${o.onclick && !more ? '<span class="lr-chev" aria-hidden="true">›</span>' : ''}</div>`;
+}
+window.rowActions = (i) => { const a = _rowActs[i]; if (a) actionSheet(a); };
+/* The small sheet behind a row's "•••": the same actions the row's icons used
+   to offer, with the same handlers. items = [{ label, icon, onclick (code) or
+   run (function), danger, hint }]. A danger item (Delete) always comes last
+   and is the only red one; its own handler still asks before deleting. The
+   sheet closes first, so a confirm or a form the action opens is not wiped. */
+let _asItems = [];
+function actionSheet(items, opts = {}) {
+  const list = (items || []).filter(Boolean);
+  _asItems = list.filter((x) => !x.danger).concat(list.filter((x) => x.danger));
+  // an action given as code runs straight from its button, exactly as it did
+  // from the row's own icon; one given as a function goes through asRun
+  const act = (x, i) => (x.onclick && typeof x.run !== 'function'
+    ? `${x.keepOpen ? '' : 'closeModal();'}${x.onclick}` : `asRun(${i})`);
+  modal(`${opts.title ? `<h3>${esc(opts.title)}</h3>` : ''}<div class="act-sheet">${_asItems.map((x, i) => `<button type="button" class="as-item${x.danger ? ' danger' : ''}${x.on ? ' on' : ''}" onclick="${act(x, i)}">`
+    + `${x.icon ? `<span class="as-ic" aria-hidden="true">${x.icon}</span>` : ''}<span class="as-l">${esc(x.label)}${x.hint ? `<small>${esc(x.hint)}</small>` : ''}</span>${x.on ? '<span class="as-on" aria-hidden="true">✓</span>' : ''}</button>`).join('')}</div>`);
+}
+window.asRun = (i) => {
+  const x = _asItems[i];
+  if (!x) return;
+  if (!x.keepOpen) closeModal();
+  if (typeof x.run === 'function') x.run();
+};
+/* Three figures side by side (Value / Collected / To collect).
+   cells = [[label, valueHtml, cls], …]; cls 'ok' or 'bad' colours the figure. */
+function kpis(cells) {
+  const c = (cells || []).filter(Boolean);
+  // a short figure (a count, "7h 30m") has room to be big like the overview
+  // tiles; a long amount keeps the size that still fits three to a row
+  const short = (v) => String(v == null ? '' : v).replace(/<[^>]*>/g, '').trim().length <= 8;
+  return `<div class="kpis${c.length === 2 ? ' two' : ''}">${c.map(([l, v, cls]) => `<div class="kpi"><div class="t-label">${esc(l)}</div><div class="kpi-v${cls ? ' ' + esc(cls) : ''}${short(v) ? ' big' : ''}">${v}</div></div>`).join('')}</div>`;
+}
+/* The one headline figure on a screen, on the brand gradient: a small label,
+   the figure (26 px, plain bold, never serif) and a line under it. */
+function figHero(label, valueHtml, sub) {
+  return `<div class="fig-hero"><div class="t-label">${esc(label)}</div><div class="t-fig">${valueHtml}</div>${sub ? `<div class="fh-s">${sub}</div>` : ''}</div>`;
+}
+Object.assign(window, { iconBtn, pillHtml, tabsBar, chipsBar, filterChip, monthBox, searchBox, listRow, actionSheet, kpis, figHero });
 
 /* ---------- animated dress watermark (sits behind a screen's content) ---------- */
 const DRESS_PATH = 'M68 34 L100 60 L132 34 C140 62 124 100 118 130 C152 172 180 240 184 286 '
@@ -1061,21 +1688,20 @@ const PK_ASKED_AT = 'pk-asked-at';
 window.offerPasskey = async () => {
   try {
     if (!(await hasPlatformAuthenticator())) return;
-    // Waved away twice, it goes quiet — but for a fortnight, not forever. A
-    // "not now" on a busy morning should not be the last the studio ever hears
-    // of it. My Profile has it permanently for anyone who wants it sooner.
-    let asked = 0, when = 0;
-    try {
-      asked = Number(localStorage.getItem(PK_ASKED) || 0);
-      when = Number(localStorage.getItem(PK_ASKED_AT) || 0);
-    } catch (e) { asked = 0; }
-    if (asked >= 2 && Date.now() - when < 14 * 24 * 3600 * 1000) return;
-    if (asked >= 2) { try { localStorage.setItem(PK_ASKED, '0'); } catch (e) {} }
+    // Asked once, it goes quiet for a fortnight — not forever, since a "not
+    // now" on a busy morning should not be the last the studio ever hears of
+    // it. It used to wait for two refusals, and closing it with ✕ counted as
+    // none, so it came back on every reload. My Profile has it any time.
+    let when = 0;
+    try { when = Number(localStorage.getItem(PK_ASKED_AT) || 0); } catch (e) { when = 0; }
+    if (Date.now() - when < 14 * 24 * 3600 * 1000) return;
     // Only once per visit, however many times the app is re-rendered.
     if (window.__pkOffered) return;
     window.__pkOffered = true;
     const keys = await GET('/api/passkeys').catch(() => []);
     if (keys.some((k) => k.usable_here)) return; // already set up on this phone
+    // Being shown is what counts, however it is closed.
+    try { localStorage.setItem(PK_ASKED_AT, String(Date.now())); } catch (e) {}
     modal(`<h3 style="margin:0 0 6px">Skip the password next time?</h3>
       <p class="hint" style="margin:0 0 4px">Unlock with ${faceLabel().replace(/^🙂 /, '')} instead. Your face stays on this phone — the studio never sees it.</p>
       <button class="btn" style="margin-top:16px" onclick="closeModal();passkeyRegister()">${faceLabel()}</button>
@@ -1215,6 +1841,146 @@ window.money0Text = money0Text;
 
 const PAGES = {};
 
+/* ---------- the home screen: greeting, one card, the apps ---------- */
+/* which app a notification belongs to, for the red number on its icon. It
+   follows the notification's own link (the place tapping it in the bell opens),
+   so the number sits on the icon that actually holds the item: an admin's
+   "salary received" opens HR > Staff, not Finance. Only a notification without
+   a link falls back to its type. Nothing, if that app is not on her home. */
+function notifApp(x, apps) {
+  const on = (k) => (k && apps.includes(k) ? k : null);
+  let p = x.link_page || '';
+  if (p) {
+    if (p === 'chats' || p === 'help' || p === 'chat') return on('messages');
+    if (p === 'dress') p = canApp('dresses', 'view') ? 'dresses' : 'mydresses';
+    else if (p === 'floatcost') p = pageAllowed('floats') ? 'floats' : 'myfloat';
+    else if (p === 'home') p = homeLinkPage(); // same place openNotif sends it
+    p = goAlias(p);
+    return on(p) || on(groupOf(p));
+  }
+  const r = state.user.role;
+  switch (x.type) {
+    case 'dress': case 'assign':
+      return on((r === 'customer' || !canApp('dresses', 'view')) ? 'mydresses' : 'app_dresses');
+    case 'task': case 'submission':
+      return on('classroom');
+    case 'course':
+      return on(canApp('academy', 'view') ? 'academy' : 'classroom');
+    case 'leave': case 'advance': case 'absence': case 'attendance':
+      if (canApp('hr', 'approve')) return on('hr');
+      return on(r === 'trainee' ? 'myattendance' : 'me');
+    case 'salary':
+      return on(canApp('hr', 'view') ? 'hr' : canApp('payroll', 'view') ? 'payroll' : 'me');
+    case 'float':
+      return on(canApp('finance', 'view') ? 'app_finance' : 'me');
+    case 'payment':
+      return on(r === 'trainee' ? 'mypay' : 'academy');
+    case 'user':
+      return on(pageAllowed('members') ? 'members' : 'academy');
+    case 'chat':
+      return on('messages');
+    case 'feed':
+      return on('feed');
+    default:
+      return null;
+  }
+}
+/* An app's number counts only what arrived since she last opened that app:
+   opening it is having looked, even if she never opens the bell list. */
+function appSeen() { try { return JSON.parse(localStorage.getItem('dalia_appseen') || '{}') || {}; } catch (e) { return {}; } }
+function markAppSeen(k) {
+  try { const s = appSeen(); s[k] = Date.now(); localStorage.setItem('dalia_appseen', JSON.stringify(s)); } catch (e) {}
+}
+async function loadHomeBadges(c) {
+  let items = [];
+  try { items = ((await GET('/api/notifications')) || {}).items || []; } catch (e) { return; }
+  const apps = homeApps();
+  const seen = appSeen();
+  const n = {};
+  items.forEach((x) => {
+    if (x.is_read) return;
+    const k = notifApp(x, apps);
+    if (!k) return;
+    const t = new Date(String(x.created_at || '').replace(' ', 'T') + 'Z').getTime();
+    if (seen[k] && !isNaN(t) && t <= seen[k]) return;
+    n[k] = (n[k] || 0) + 1;
+  });
+  c.querySelectorAll('.app-badge[data-app]').forEach((b) => {
+    const v = n[b.dataset.app] || 0;
+    if (v > 0) { b.textContent = v > 99 ? '99+' : String(v); b.hidden = false; }
+  });
+}
+function homeGreeting() {
+  const u = state.user;
+  const first = String(u.name || '').trim().split(/\s+/)[0] || '';
+  if (!isTeam() && u.role !== 'trainee') return `Hello${first ? ', ' + first : ''}`;
+  let h = new Date().getHours();
+  try { h = Number(new Intl.DateTimeFormat('en-GB', { hour: 'numeric', hourCycle: 'h23', timeZone: STUDIO_TZ }).format(new Date())); } catch (e) {}
+  const part = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+  return `${part}${first ? ', ' + first : ''}`;
+}
+function homeDate() {
+  try { return new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', timeZone: STUDIO_TZ }); }
+  catch (e) { return new Date().toDateString(); }
+}
+PAGES.apps = async (c) => {
+  const u = state.user;
+  const apps = homeApps();
+  const tiles = apps.map((k) => {
+    const t = GROUPS[k] || APP_TILES[k] || {};
+    return `<button class="app-tile" onclick="go(${jsq(k)})">
+      <span class="app-sq" style="--c:${esc(t.color || '#efe3fd')}">${esc(appIcon(k))}</span>
+      <span class="app-lb">${esc(appLabel(k))}</span>
+      <span class="app-badge" data-app="${esc(k)}" hidden></span>
+    </button>`;
+  }).join('');
+  c.innerHTML = luxBackdrop() + `<div class="home-lux apps-home">
+      <div class="apps-hi">${esc(homeGreeting())}</div>
+      <div class="apps-date" id="appsDate">${esc(homeDate())}</div>
+      <div id="appsTop" class="apps-top"></div>
+      ${apps.length ? `<div class="apps-grid">${tiles}</div>` : empty('Nothing here for you yet', '⊞')}
+      <div id="appsAfter" class="apps-after"></div>
+    </div>`;
+  const jobs = [loadHomeBadges(c)];
+  // a student's round goes on the date line
+  if (u.role === 'trainee' && u.round_id) {
+    jobs.push(GET('/api/rounds').then((rounds) => {
+      const r = (rounds || []).find((x) => x.id === u.round_id);
+      const el = c.querySelector('#appsDate');
+      if (r && el) el.textContent = `${r.name}${r.number && !String(r.name).includes(String(r.number)) ? ' · Round ' + r.number : ''} · ${homeDate()}`;
+    }).catch(() => {}));
+  }
+  // the one card on top (portal.js): check in/out, her dress… Never allowed to
+  // break the home screen.
+  if (typeof window.homeTopCard === 'function') {
+    jobs.push((async () => {
+      const top = c.querySelector('#appsTop');
+      const after = c.querySelector('#appsAfter');
+      try {
+        const res = await window.homeTopCard(top);
+        if (typeof res === 'string') { if (res) top.innerHTML = res; }
+        else if (res && typeof res === 'object') {
+          if (res.top) top.innerHTML = res.top;
+          if (res.after) after.innerHTML = res.after;
+        }
+        runCounters(c);
+      } catch (e) { /* no card is better than no home */ }
+    })());
+  }
+  await Promise.all(jobs);
+};
+
+/* The bits the side drawer used to carry, for the bottom of My Profile:
+   portal.js puts this at the end of PAGES.profile. */
+function profileExtrasHtml() {
+  return `<div class="card pf-extras">
+    ${appInstalled() ? '' : '<button class="btn sec" onclick="installApp()">📲 Install app</button>'}
+    <button class="btn sec" style="margin-top:8px" onclick="logout()">Sign out</button>
+    <div class="pf-ver">Version ${esc(APP_VERSION)} · <a href="#" onclick="forceUpdate();return false">Update now</a></div>
+  </div>`;
+}
+window.profileExtrasHtml = profileExtrasHtml;
+
 /* ---------- payment receipt: a screen you can leave, and print ---------- */
 function printReceipt(o) { window._receipt = o; go('receipt'); }
 window.printReceipt = printReceipt;
@@ -1293,7 +2059,7 @@ PAGES.payslip = async (c) => {
   const psm = (n) => {
     const v = Number(n || 0);
     const cur = (window._cfg && window._cfg.currency) || 'EGP';
-    return `<bdi>${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}<span class="ps-cur">${esc(cur)}</span></bdi>`;
+    return `<bdi class="m">${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}<span class="ps-cur">${esc(cur)}</span></bdi>`;
   };
   const line = (label, detail, amount, kind) => `<tr class="${kind || ''}">
     <td>${esc(label)}${detail ? `<span class="ps-detail">${esc(detail)}</span>` : ''}</td>
@@ -1459,13 +2225,13 @@ window.openAttSheet = (sheet) => { window._attsheet = sheet; go('attsheet'); };
 function timeago(s) {
   if (!s) return '';
   const t = new Date(String(s).replace(' ', 'T') + 'Z').getTime();
-  if (isNaN(t)) return String(s).slice(0, 10);
+  if (isNaN(t)) return fmtDay(s);
   const m = Math.floor((Date.now() - t) / 60000);
   if (m < 1) return 'now';
   if (m < 60) return `${m}m ago`;
   const h = Math.floor(m / 60); if (h < 24) return `${h}h ago`;
   const d = Math.floor(h / 24); if (d < 30) return `${d}d ago`;
-  return String(s).slice(0, 10);
+  return fmtDay(s);
 }
 const NOTIF_ICON = { dress: '👗', assign: '🧵', feed: '✦', payment: '💳', salary: '💵', leave: '🌴', advance: '💰', absence: '🚫', user: '👤', course: '🎬', chat: '💬', task: '✎', submission: '📥', attendance: '🕒', float: '🧰' };
 async function refreshNotifBadge() {
@@ -1487,21 +2253,49 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 PAGES.notifications = async (c) => {
   const { items, unread } = await GET('/api/notifications');
   if (unread > 0) { try { await POST('/api/notifications/read-all'); } catch (e) {} refreshNotifBadge(); }
+  // One list row a notice, with a › when it opens something. The words come
+  // from the server as they are stored; only how they read is changed here:
+  // a stored date "2026-10-08" reads "8 Oct" and a month "2026-11" reads
+  // "November 2026", like every other list, and a closing emoji that only
+  // repeats the row's own icon (the 💳 after "A payment … was recorded") is
+  // dropped so it does not wrap onto a line of its own. The body sits in a
+  // <bdi> so an Arabic subject cannot split "22 Aug" around itself.
+  const readable = (s) => String(s || '')
+    .replace(/\b(\d{4}-\d{2}-\d{2})(?:T[\d:.]+Z?)?/g, (m, d) => fmtDay(d))
+    .replace(/\b(\d{4}-\d{2})\b(?!-)/g, (m) => fmtMonth(m));
+  const noRepeat = (t, ic) => {
+    let s = String(t || '').trim();
+    for (const e of ['💳', ic]) if (e && s.endsWith(e)) s = s.slice(0, -e.length).trim();
+    return s;
+  };
   c.innerHTML = title('Notifications', '🔔') +
     (items.length
-      ? `<div class="card" style="margin-top:6px;padding:4px 0">${items.map((n) => `
-        <div class="item notif ${n.is_read ? '' : 'notif-unread'}" onclick="openNotif('${n.link_page || ''}',${n.link_id || 'null'})">
-          <div class="av">${NOTIF_ICON[n.type] || '🔔'}</div>
-          <div class="main"><div class="nm">${esc(n.title || '')}</div>
-            <div class="sub">${n.body ? esc(n.body) + ' · ' : ''}${timeago(n.created_at)}</div></div>
-          ${n.image ? `<img class="thumb" style="width:44px;height:44px;aspect-ratio:1;border-radius:8px" src="${esc(mediaUrl(n.image))}"/>` : ''}
-        </div>`).join('')}</div>`
+      ? `<div class="card list notif-list">${items.map((n) => {
+        const ic = NOTIF_ICON[n.type] || '🔔';
+        return listRow({
+          icon: ic,
+          title: noRepeat(n.title, ic),
+          sub: `${n.body ? `<bdi>${esc(readable(n.body))}</bdi> · ` : ''}${timeago(n.created_at)}`,
+          onclick: n.link_page ? `openNotif(${jsq(n.link_page)},${Number(n.link_id) || 'null'})` : '',
+          end: n.image ? `<img class="thumb lr-thumb" src="${esc(mediaUrl(n.image))}" alt="" loading="lazy"/>` : '',
+          cls: `notif-row${n.is_read ? '' : ' notif-unread'}`,
+        });
+      }).join('')}</div>`
       : empty('No notifications yet', '🔔'));
 };
+/* 'home' in a notification (a manual attendance log decided) meant her own
+   attendance screen when Home was that screen; Home is the apps now, so send
+   her to the attendance itself. */
+function homeLinkPage() {
+  if (isTeam() && pageAllowed('mycheck')) return 'mycheck';
+  if (pageAllowed('myattendance')) return 'myattendance';
+  return 'apps';
+}
 window.openNotif = (page, id) => {
   if (!page) return;
+  if (page === 'home') page = homeLinkPage();
   if (page === 'dress') {
-    if (['admin', 'manager', 'staff'].includes(state.user.role)) { window._dressId = id; return go('dress'); }
+    if (canApp('dresses', 'view')) { window._dressId = id; return go('dress'); }
     window._openDressAfter = id;
     go('mydresses');
     return;
@@ -1521,8 +2315,309 @@ window.openNotif = (page, id) => {
   if (page === 'homework' && id) window._openTaskAfter = id; // land on that task's hand-in list
   if ((page === 'chats' || page === 'help') && id) window._openChatAfter = id; // open that conversation
   if (page === 'mysalary' && id) window._openPayAfter = id; // land on that payment's month, not today's
+  // a conversation for somebody without the studio inbox opens in her own help screen
+  if (page === 'chats' && !pageAllowed('chats')) page = 'help';
   const target = PAGES[page] ? page : 'notifications';
   go(target);
 };
 
-boot();
+/* ============ A DRESS IS A PROJECT: "for which dress?" and logged hours ============
+   One list of the dresses still being made, behind every "For which dress?"
+   field and the Log hours screen. The server names them (Dress #16 · due …, or
+   the client's name for whoever may see clients), so a seamstress never sees a
+   name she is not meant to. It is asked for once and kept for half a minute: a
+   form with two pickers on it should not ask twice. */
+let _dpCache = null, _dpAt = 0;
+function dressPickList(fresh) {
+  if (fresh || !_dpCache || Date.now() - _dpAt > 30000) {
+    _dpAt = Date.now();
+    _dpCache = GET('/api/my-dresses-to-log').catch((e) => { _dpCache = null; throw e; });
+  }
+  return _dpCache;
+}
+window.dressPickList = dressPickList;
+// what a dress is called where the server did not name it (a finished dress the
+// owner is logging hours on is not in the open list)
+function dressFallbackLabel(id) { return 'Dress #' + id; }
+const _dp = {};
+let _dpSeq = 0;
+
+/* dressPicker({ name, value, allowSplit, total }) → the HTML of a select named
+   `name`: empty is "No dress" (it stays a studio cost), then the open dresses,
+   and with allowSplit a last "＋ split over several", which opens a small editor
+   under it. The editor writes [{dress_id, amount}] as JSON into a hidden input
+   named name + '_shares'; readDressPicker() reads either back. `value` may be a
+   dress id, or a list of shares (an expense already split). `total` is the
+   amount being split; when the form has an amount field, that is read instead,
+   so the figure follows what she types. */
+async function dressPicker({ name = 'dress_id', value = null, allowSplit = false, total = 0, emptyLabel = 'No dress' } = {}) {
+  let list = { dresses: [] };
+  try { list = await dressPickList(); } catch (e) { /* no dresses to offer: the field still draws, empty */ }
+  const dresses = (list && list.dresses) || [];
+  const uid = 'dp' + (++_dpSeq);
+  const shares = Array.isArray(value) ? value.filter((s) => s && s.dress_id) : null;
+  const split = !!(allowSplit && shares && shares.length > 1);
+  const one = split ? '' : String(shares && shares.length === 1 ? shares[0].dress_id : (value ?? ''));
+  const opts = dresses.map((d) => ({ id: String(d.id), label: d.label || dressFallbackLabel(d.id) }));
+  // a dress already chosen that is no longer open still shows as chosen
+  const known = new Set(opts.map((o) => o.id));
+  if (one && !known.has(one)) { known.add(one); opts.unshift({ id: one, label: dressFallbackLabel(one) }); }
+  (shares || []).forEach((s) => { const k = String(s.dress_id); if (!known.has(k)) { known.add(k); opts.push({ id: k, label: dressFallbackLabel(k) }); } });
+  _dp[uid] = { name, total: Number(total) || 0, opts,
+    rows: split ? shares.map((s) => ({ dress_id: String(s.dress_id), amount: Number(s.amount) || 0 })) : [] };
+  return `<div class="dpick" id="${uid}" data-name="${esc(name)}" data-prev="${esc(one)}">
+    <select name="${esc(name)}" onchange="dpChange('${uid}', this.value)">
+      <option value="">${esc(emptyLabel)}</option>
+      ${opts.map((o) => `<option value="${esc(o.id)}" ${!split && o.id === one ? 'selected' : ''}>👗 ${esc(o.label)}</option>`).join('')}
+      ${allowSplit ? `<option value="__split" ${split ? 'selected' : ''}>＋ split over several</option>` : ''}
+    </select>
+    <input type="hidden" name="${esc(name)}_shares" id="${uid}_sh" value="${esc(split ? JSON.stringify(_dp[uid].rows.map((r) => ({ dress_id: Number(r.dress_id), amount: r.amount }))) : '')}" />
+    <div class="dpk-split" id="${uid}_split" ${split ? '' : 'style="display:none"'}>${split ? dpSplitHtml(uid) : ''}</div>
+  </div>`;
+}
+window.dressPicker = dressPicker;
+
+// the amount being split: the form's own amount field when it has one
+function dpTotal(uid) {
+  const box = document.getElementById(uid);
+  const form = box && box.closest('form, .modal, .card');
+  const amt = form && form.querySelector('[name="amount"]');
+  const v = amt ? Number(amt.value) : NaN;
+  return v > 0 ? v : (_dp[uid] ? _dp[uid].total : 0);
+}
+const _c2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+function dpSplitHtml(uid) {
+  const s = _dp[uid];
+  const total = dpTotal(uid);
+  const sum = _c2(s.rows.reduce((t, r) => t + (Number(r.amount) || 0), 0));
+  const row = (r, i) => `<div class="dpk-row">
+    <select onchange="dpRow('${uid}',${i},'dress_id',this.value)">
+      <option value="">Which dress?</option>
+      ${s.opts.map((o) => `<option value="${esc(o.id)}" ${o.id === String(r.dress_id) ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+    </select>
+    <input type="number" inputmode="decimal" step="0.01" min="0" placeholder="Amount" value="${r.amount ? esc(r.amount) : ''}"
+      oninput="dpRow('${uid}',${i},'amount',this.value)" />
+    <button type="button" class="icon-btn btn-icon" title="Remove this dress" aria-label="Remove this dress" onclick="dpDel('${uid}',${i})">✕</button>
+  </div>`;
+  return `${s.rows.map(row).join('')}
+    <div class="dpk-foot">
+      <button type="button" class="btn ghost sm" onclick="dpAdd('${uid}')">＋ Another dress</button>
+      ${total > 0 ? `<button type="button" class="btn ghost sm" onclick="dpEven('${uid}')">Split evenly</button>` : ''}
+      <span class="hint" id="${uid}_left">${esc(dpLeftText(total, sum))}</span>
+    </div>
+    <a href="#" class="hint" onclick="dpOne('${uid}');return false">‹ back to one dress</a>`;
+}
+function dpLeftText(total, sum) {
+  if (!(total > 0)) return `${moneyText(sum)} on dresses`;
+  const left = _c2(total - sum);
+  if (Math.abs(left) < 0.005) return 'All of it is on dresses ✓';
+  return left > 0 ? `${moneyText(left)} stays a studio cost` : `${moneyText(-left)} more than the cost`;
+}
+// writes the rows into the hidden input the form sends
+function dpWrite(uid) {
+  const s = _dp[uid]; const h = document.getElementById(uid + '_sh');
+  if (!s || !h) return;
+  const rows = s.rows.filter((r) => r.dress_id).map((r) => ({ dress_id: Number(r.dress_id), amount: _c2(r.amount) }));
+  h.value = rows.length ? JSON.stringify(rows) : '';
+  const l = document.getElementById(uid + '_left');
+  if (l) l.textContent = dpLeftText(dpTotal(uid), _c2(s.rows.reduce((a, r) => a + (Number(r.amount) || 0), 0)));
+}
+function dpPaint(uid) {
+  const box = document.getElementById(uid + '_split');
+  if (box) box.innerHTML = dpSplitHtml(uid);
+  dpWrite(uid);
+}
+window.dpChange = (uid, v) => {
+  const s = _dp[uid]; const box = document.getElementById(uid);
+  if (!s || !box) return;
+  const sel = box.querySelector('select[name]'); const sp = document.getElementById(uid + '_split');
+  if (v === '__split') {
+    // the dress already picked becomes the first line, so nothing is lost
+    if (!s.rows.length) s.rows = [{ dress_id: box.dataset.prev || '', amount: 0 }, { dress_id: '', amount: 0 }];
+    if (sp) sp.style.display = '';
+    dpPaint(uid);
+    return;
+  }
+  if (sel && sel.value !== v) sel.value = v;
+  box.dataset.prev = v;
+  s.rows = [];
+  if (sp) { sp.style.display = 'none'; sp.innerHTML = ''; }
+  dpWrite(uid);
+};
+// back from the split editor to one dress: the first dress in the split (or
+// the one picked before it), not "No dress" — the cost stays on a dress
+window.dpOne = (uid) => {
+  const s = _dp[uid]; const box = document.getElementById(uid);
+  if (!s || !box) return;
+  const first = (s.rows.find((r) => r.dress_id) || {}).dress_id;
+  window.dpChange(uid, String(first || box.dataset.prev || ''));
+};
+window.dpRow = (uid, i, k, v) => { const s = _dp[uid]; if (!s || !s.rows[i]) return; s.rows[i][k] = k === 'amount' ? Number(v) || 0 : v; dpWrite(uid); };
+window.dpAdd = (uid) => { const s = _dp[uid]; if (!s || s.rows.length >= 20) return; s.rows.push({ dress_id: '', amount: 0 }); dpPaint(uid); };
+window.dpDel = (uid, i) => { const s = _dp[uid]; if (!s) return; s.rows.splice(i, 1); if (!s.rows.length) return window.dpChange(uid, ''); dpPaint(uid); };
+// even parts to the piastre; whatever rounding is left lands on the last one
+window.dpEven = (uid) => {
+  const s = _dp[uid]; const t = dpTotal(uid);
+  if (!s || !(t > 0) || !s.rows.length) return;
+  const n = s.rows.length, part = Math.floor((t / n) * 100) / 100;
+  s.rows.forEach((r, i) => { r.amount = i === n - 1 ? _c2(t - part * (n - 1)) : part; });
+  dpPaint(uid);
+};
+/* What a picker holds: { dress_id } for one dress, { shares } when split, {}
+   for none. `root` is the form (or anything around the picker). */
+function readDressPicker(root, name = 'dress_id') {
+  const r = root || document;
+  const sel = r.querySelector(`select[name="${name}"]`);
+  if (!sel || !sel.value) return {};
+  if (sel.value === '__split') {
+    let shares = [];
+    try { shares = JSON.parse((r.querySelector(`[name="${name}_shares"]`) || {}).value || '[]'); } catch (e) { shares = []; }
+    shares = shares.filter((x) => x && x.dress_id && Number(x.amount) > 0);
+    return shares.length ? { shares } : {};
+  }
+  return { dress_id: Number(sel.value) };
+}
+window.readDressPicker = readDressPicker;
+
+/* ---- Log hours ----
+   Small on purpose: which dress, how long, what she did. She sees hours and
+   never what they cost. Logging for somebody else (user_id) is the owner's or
+   HR's; the server checks it either way. From check-out it arrives with the day
+   already filled in (what she worked minus what she has logged) and a Skip. */
+const LH_CHIPS = [[60, '1h'], [120, '2h'], [210, '3h 30m']];
+// the one duration style of the app ("7h 30m"); kept under this name for the
+// screens that already call it
+function lhFmt(min) { return window.fmtDur(min); }
+window.lhFmt = lhFmt;
+// her shift's length (the studio's if she has none of her own): the "Full day" chip
+function lhFullDay() {
+  const cfg = window._cfg || {}, me = state.user || {};
+  const hm = (s, d) => { const [h, m] = String(s || d).split(':').map(Number); return (h || 0) * 60 + (m || 0); };
+  const len = hm(me.shift_end || cfg.check_out_time, '17:00') - hm(me.shift_start || cfg.check_in_time, '09:00');
+  return len > 0 && len <= 960 ? len : 480;
+}
+// the server takes her own hours back seven days; the list shows the same week
+const _weekAgo = () => new Date(Date.parse(today() + 'T00:00:00Z') - 7 * 864e5).toISOString().slice(0, 10);
+async function openLogHours({ dress_id = null, user_id = null, user_name = '', prefillMinutes = null, afterSave = null, fromCheckout = false } = {}) {
+  const other = user_id != null && user_id !== '' && Number(user_id) !== (state.user && state.user.id);
+  let list = { dresses: [] };
+  try { list = await dressPickList(true); } catch (e) {}
+  const dresses = (list && list.dresses) || [];
+  // nothing chosen for her: the dress handed to her, or the only one there is
+  const pre = dress_id || ((dresses.find((d) => d.mine) || (dresses.length === 1 ? dresses[0] : null) || {}).id) || null;
+  const picker = await dressPicker({ name: 'lh_dress', value: pre, emptyLabel: '— Which dress? —' });
+  const start = Math.min(960, Math.max(0, Math.round(Number(prefillMinutes) || 0)));
+  window._lh = { minutes: start || 60, user_id: other ? Number(user_id) : null, afterSave, fromCheckout };
+  const full = lhFullDay();
+  modal(`<h3>🕒 ${other ? 'Log hours' + (user_name ? ' · ' + esc(user_name) : '') : 'Log my hours'}</h3>
+    ${fromCheckout ? '<p class="hint" style="margin:-6px 0 10px">Which dress did you work on today, and for how long? You can skip this.</p>' : ''}
+    <div class="lh">
+      <label>Which dress?</label>${picker}
+      <label>Day</label><input type="date" id="lh_date" value="${esc(today())}" max="${esc(today())}" ${other ? '' : `min="${esc(_weekAgo())}"`} />
+      <label>How long?</label>
+      <div class="lh-step">
+        <button type="button" class="icon-btn lg" onclick="lhAdd(-15)" aria-label="15 minutes less" title="15 minutes less">−</button>
+        <div class="lh-big" id="lh_show" aria-live="polite">${esc(lhFmt(window._lh.minutes))}</div>
+        <button type="button" class="icon-btn lg" onclick="lhAdd(15)" aria-label="15 minutes more" title="15 minutes more">＋</button>
+      </div>
+      <div class="filters lh-chips">
+        ${LH_CHIPS.map(([m, l]) => `<button type="button" class="chip" data-m="${m}" onclick="lhSet(${m})">${esc(l)}</button>`).join('')}
+        <button type="button" class="chip" data-m="${full}" onclick="lhSet(${full})">Full day</button>
+        ${start && ![60, 120, 210, full].includes(start) ? `<button type="button" class="chip" data-m="${start}" onclick="lhSet(${start})">Today ${esc(lhFmt(start))}</button>` : ''}
+      </div>
+      <label>What did you do? <span class="hint">(optional)</span></label>
+      <input id="lh_note" maxlength="300" placeholder="e.g. sewed the bodice lining" />
+      <div class="err hidden" id="lhErr"></div>
+      <div class="t-label lh-wk-t">This week</div>
+      <div id="lh_week"><div class="spinner"></div></div>
+      ${sheetFoot(`${fromCheckout ? '<button type="button" class="btn sec" onclick="closeModal()">Skip</button>' : ''}
+        <button type="button" class="btn" id="lhSave" onclick="lhSave()">Save</button>`)}
+    </div>`);
+  lhMarkChip();
+  lhLoadWeek();
+}
+window.openLogHours = openLogHours;
+function lhMarkChip() {
+  const m = window._lh ? window._lh.minutes : 0;
+  document.querySelectorAll('.lh-chips .chip').forEach((b) => b.classList.toggle('active', Number(b.dataset.m) === m));
+  const s = document.getElementById('lh_show'); if (s) s.textContent = lhFmt(m);
+}
+window.lhSet = (m) => { if (!window._lh) return; window._lh.minutes = Math.min(960, Math.max(0, Number(m) || 0)); lhMarkChip(); };
+window.lhAdd = (d) => { if (!window._lh) return; window.lhSet(Math.round((window._lh.minutes + d) / 15) * 15 || (d > 0 ? 15 : 0)); };
+async function lhLoadWeek() {
+  const box = document.getElementById('lh_week');
+  if (!box || !window._lh) return;
+  const who = window._lh.user_id;
+  try {
+    const rows = await GET(`/api/dress-hours?${who ? 'user_id=' + who : 'mine=1'}&from=${_weekAgo()}`);
+    if (!document.getElementById('lh_week')) return;
+    box.innerHTML = lhRowsHtml(rows, 'lhDel');
+  } catch (e) { box.innerHTML = errorBlock(e, 'lhLoadWeek()'); }
+}
+window.lhLoadWeek = lhLoadWeek;
+/* A list of logged hours with their total; `del` names the function a bin calls. */
+function lhRowsHtml(rows, del) {
+  if (!rows || !rows.length) return empty('Nothing logged this week yet', '🧵', { sm: true });
+  const tot = rows.reduce((t, r) => t + (Number(r.minutes) || 0), 0);
+  // one row each, the same row as every other list: dress, the day as "8 Oct"
+  // and the note, the time on the right, and a bin only where it may be taken off
+  return `<div class="card lh-week">${rows.map((r) => listRow({
+    icon: '🧵',
+    // the server writes "· due 2026-12-08" into the label; it reads "· due 8 Dec"
+    // here, which also leaves room for it before the "…" cuts the line
+    title: String(r.dress_label || dressFallbackLabel(r.dress_id)).replace(/\b(\d{4}-\d{2}-\d{2})\b/g, (m) => fmtDay(m)),
+    sub: `${esc(fmtDay(r.date))}${r.note ? ' · ' + esc(r.note) : ''}`,
+    amount: esc(lhFmt(r.minutes)),
+    end: r.can_delete && del ? iconBtn('🗑', 'Take these hours off', `${del}(${Number(r.id)})`, 'plain danger') : '',
+  })).join('')}</div><div class="hint lh-tot">${esc(lhFmt(tot))} in all</div>`;
+}
+window.lhRowsHtml = lhRowsHtml;
+window.lhDel = async (id) => {
+  if (!confirm('Take these hours off?')) return;
+  try { await DEL('/api/dress-hours/' + id); dressPickList(true).catch(() => {}); toast('Taken off'); lhLoadWeek(); }
+  catch (e) { toast(e.message, 'error'); }
+};
+window.lhSave = async () => {
+  const lh = window._lh; const root = document.getElementById('modal-root');
+  if (!lh || !root) return;
+  const err = document.getElementById('lhErr');
+  const fail = (m) => { if (err) { err.textContent = m; err.classList.remove('hidden'); } };
+  const pick = readDressPicker(root, 'lh_dress');
+  if (!pick.dress_id) return fail('Which dress was it?');
+  if (!(lh.minutes >= 1)) return fail('How long did you work on it?');
+  const btn = document.getElementById('lhSave');
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  try {
+    const body = { dress_id: pick.dress_id, date: (document.getElementById('lh_date') || {}).value || today(),
+      minutes: lh.minutes, note: ((document.getElementById('lh_note') || {}).value || '').trim() || null };
+    if (lh.user_id) body.user_id = lh.user_id;
+    const r = await POST('/api/dress-hours', body);
+    dressPickList(true).catch(() => {});
+    toast(`${lhFmt(lh.minutes)} logged ✓`);
+    closeModal();
+    if (typeof lh.afterSave === 'function') { try { lh.afterSave(r); } catch (e) {} }
+  } catch (e) {
+    fail(e.message);
+    if (btn) { btn.disabled = false; btn.textContent = 'Save'; }
+  }
+};
+/* After a check-out: for somebody who works here and can see the dress book,
+   offer to put the day on a dress. Never in the way — any failure, no open
+   dress, or nothing left to log, and nothing happens at all. */
+async function offerLogHoursAfterCheckout() {
+  try {
+    const u = state.user;
+    if (!u || !TEAM_ROLES.includes(u.role) || !canApp('dresses', 'view')) return;
+    const p = await dressPickList(true);
+    if (!p || !p.dresses || !p.dresses.length) return;
+    const left = p.today ? Number(p.today.left_minutes) || 0 : 0;
+    if (left < 5) return;
+    await openLogHours({ prefillMinutes: Math.min(960, Math.round(left / 5) * 5), fromCheckout: true });
+  } catch (e) { /* the check-out itself already went through */ }
+}
+window.offerLogHoursAfterCheckout = offerLogHoursAfterCheckout;
+
+// admin.js and portal.js add the screens; the menu is built from them, so start
+// only once all three files have run.
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+else boot();

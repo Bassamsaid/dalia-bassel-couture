@@ -14,7 +14,14 @@ export function attMins(ci, co) {           // minutes between two "HH:MM" times
   if (m < 0) m += 1440;
   return m;
 }
-export const fmtDur = (m) => `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+/* One way to write a length of time, the same as window.fmtDur in the app in
+   service: "7h 30m", "2h", "45m" — never "0h 45m". */
+export const fmtDur = (min) => {
+  const t = Math.max(0, Math.round(Number(min) || 0));
+  const h = Math.floor(t / 60), r = t % 60;
+  if (!h) return `${r}m`;
+  return r ? `${h}h ${String(r).padStart(2, '0')}m` : `${h}h`;
+};
 
 export function clockIn(d, tz) {
   if (tz) {

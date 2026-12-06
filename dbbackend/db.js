@@ -72,6 +72,77 @@ db.transaction = async (fn) => {
 // A migration that has already been applied throws; that is the signal it is done.
 const tryExec = async (sql) => { try { await db.exec(sql); } catch (e) { /* already applied */ } };
 
+// The old "hide a section from a role" switches (role_perms) become rights.
+// Before, the studio had hidden Purchases from managers; now that is the
+// managers' Purchases level, so the screen still matches what the studio
+// chose. It is kept per role (settings 'role_rights') and laid on the role's
+// preset, so a manager added later is kept out too, not only those here today.
+// Only a page that IS its whole app becomes that app's None. The old Academy
+// and Classroom screens stored their tabs, not the app: when every tab that
+// role could open was hidden, the app was gone for them, so it becomes None.
+// A single tab hidden out of an app they keep cannot: None would take the
+// rest of the app with it. Each of those is named in the log, so nobody has to
+// guess which switch did not come across.
+// Run at start-up once, and again after a restore that put role_perms rows
+// back (an old backup restored onto a fresh database would otherwise bring
+// its hidden sections back). Levels only ever go down: what is already in
+// role_rights is kept and the lower of the two wins.
+async function carryRolePerms() {
+  const { LEVELS, applyRoleOverrides } = require('./rights');
+  const hidden = await db.prepare('SELECT role, page FROM role_perms WHERE visible = 0').all();
+  const PAGE_APP = { purchases: 'purchases', expenses: 'finance', floats: 'finance', expsum: 'finance', staff: 'hr', dresses: 'dresses', academy: 'academy', classroom: 'classroom' };
+  // the tabs each role could open on the old merged screens (HEAD app.js GROUPS)
+  const GROUP_TABS = {
+    academy: { manager: ['students', 'finance', 'rounds', 'courses'], staff: ['students', 'courses'] },
+    classroom: { trainee: ['homework', 'quizzes', 'notes'] },
+  };
+  // still hidden, by the level the page now needs rather than by a switch
+  const ALREADY = {
+    finance: "the Payments page now needs Academy Approve, above the manager's Edit",
+    vendors: "the supplier register needs Purchases Approve, above the manager's Edit",
+    attreqs: 'manual-log requests need HR Approve',
+  };
+  const byRole = {};
+  for (const h of hidden) (byRole[h.role] = byRole[h.role] || new Set()).add(h.page);
+  let over = {};
+  try {
+    const rr = await db.prepare("SELECT value FROM settings WHERE key = 'role_rights'").get();
+    if (rr && rr.value) over = JSON.parse(rr.value) || {};
+  } catch (e) { over = {}; }
+  const lower = (role, app) => {
+    const cur = over[role] && over[role][app];
+    if (cur && LEVELS.indexOf(cur) <= 0) return; // already None
+    over[role] = { ...(over[role] || {}), [app]: 'none' };
+  };
+  for (const [role, pages] of Object.entries(byRole)) {
+    if (role === 'admin') { console.log(`Rights: "${[...pages].join('", "')}" hidden from admins; an admin always sees everything, so it is not carried over.`); continue; }
+    const done = new Set();
+    for (const [app, roles] of Object.entries(GROUP_TABS)) {
+      const tabs = roles[role];
+      if (tabs && tabs.every((t) => pages.has(t))) {
+        lower(role, app); tabs.forEach((t) => done.add(t));
+        console.log(`Rights: every ${app} tab was hidden from ${role}s, so their ${app} level is set to None.`);
+      }
+    }
+    for (const page of pages) {
+      if (done.has(page)) continue;
+      const app = PAGE_APP[page];
+      if (app) {
+        lower(role, app);
+        console.log(`Rights: "${page}" was hidden from ${role}s, so their ${app} level is set to None.`);
+      } else if (ALREADY[page]) {
+        console.log(`Rights: "${page}" was hidden from ${role}s; it stays hidden because ${ALREADY[page]}.`);
+      } else {
+        console.warn(`Rights: "${page}" was hidden from ${role}s; NOT carried over (it is one screen of an app they keep). Lower that role's people on the rights screen if it must stay hidden.`);
+      }
+    }
+  }
+  if (Object.keys(over).length) {
+    await db.prepare("INSERT INTO settings (key,value) VALUES ('role_rights',?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(over));
+    applyRoleOverrides(over); // lowers the live presets now, not only at the next start
+  }
+}
+
 /* A month is YYYY-MM everywhere it is written, read or compared. Some rows carry
    it the other way round — 09-2026 — and nothing recognises those: the month is
    not named in the notification, the cost is dated to today instead of the month
@@ -105,6 +176,20 @@ function verifyPassword(pw, stored) {
   const a = Buffer.from(hash, 'hex');
   const b = Buffer.from(test, 'hex');
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// The same check without holding up every other request while it works: scrypt
+// is slow on purpose, and the sync version stops the whole server for each try.
+function verifyPasswordAsync(pw, stored) {
+  if (!stored || !stored.includes(':')) return Promise.resolve(false);
+  const [salt, hash] = stored.split(':');
+  return new Promise((resolve) => {
+    crypto.scrypt(String(pw), salt, 32, (err, key) => {
+      if (err) return resolve(false);
+      const a = Buffer.from(hash, 'hex');
+      resolve(a.length === key.length && crypto.timingSafeEqual(a, key));
+    });
+  });
 }
 
 // Schema, migrations and the first-run seed, in order.
@@ -768,6 +853,91 @@ const ready = (async () => {
   // came out of. A float holder may take back only what she herself recorded,
   // and only on the day she recorded it.
   await tryExec('ALTER TABLE expenses ADD COLUMN recorded_by INTEGER');
+  // Wrong guesses at a login code: after a few the code is thrown away, so six
+  // digits cannot simply be tried one after another.
+  await tryExec('ALTER TABLE otps ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
+  // Failed sign-ins per email and per address, so passwords and codes cannot be
+  // guessed at speed. Kept in the database so every server instance sees them.
+  await tryExec(`CREATE TABLE IF NOT EXISTS auth_throttle (
+    key TEXT PRIMARY KEY,
+    count INTEGER NOT NULL DEFAULT 0,
+    window_start TEXT NOT NULL
+  )`);
+  // Access rights per person (JSON: { apps: { app: level }, clients, money }).
+  // Empty = exactly the role's preset (see rights.js).
+  await tryExec('ALTER TABLE users ADD COLUMN rights TEXT');
+  // Who changed whose rights, and to what — kept for good.
+  await tryExec(`CREATE TABLE IF NOT EXISTS rights_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    changed_by INTEGER,
+    old_rights TEXT,
+    new_rights TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`);
+  // A dress is a project: what it really cost is its materials (purchase_lines
+  // already carry dress_id), a share of other studio costs, and the hours the
+  // team spent on it. A cost can be split over several dresses, so the share
+  // lives in its own table rather than as a column on the expense.
+  await tryExec(`CREATE TABLE IF NOT EXISTS expense_dresses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    expense_id INTEGER NOT NULL,
+    dress_id INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    created_by INTEGER,
+    created_at TEXT DEFAULT (datetime('now'))
+  )`);
+  await tryExec('CREATE INDEX IF NOT EXISTS idx_expense_dresses_dress ON expense_dresses(dress_id)');
+  await tryExec('CREATE INDEX IF NOT EXISTS idx_expense_dresses_expense ON expense_dresses(expense_id)');
+  // Hours somebody spent on a dress. What an hour of her salary was worth in
+  // that month (hourlyCost in server.js) is stored with the row as `rate` when
+  // it is written, so a raise, a new shift or deleting her later never
+  // rewrites what an earlier dress cost. 0 = no salary set.
+  await tryExec(`CREATE TABLE IF NOT EXISTS dress_hours (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dress_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    date TEXT NOT NULL,
+    minutes INTEGER NOT NULL,
+    note TEXT,
+    created_by INTEGER,
+    created_at TEXT DEFAULT (datetime('now'))
+  )`);
+  await tryExec('ALTER TABLE dress_hours ADD COLUMN rate REAL');
+  await tryExec('CREATE INDEX IF NOT EXISTS idx_dress_hours_dress ON dress_hours(dress_id)');
+  await tryExec('CREATE INDEX IF NOT EXISTS idx_dress_hours_user_date ON dress_hours(user_id, date)');
+  // email_verified = she has shown the email is hers: she opened an invite link
+  // sent to it, or signed in with a code mailed to it. Signing up only types an
+  // address, so a dress is never handed to an account on that alone.
+  await tryExec('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0');
+  // Once: clients already on the books came in through the studio's invite and
+  // have claimed it, so they count as proven. Self-made visitor accounts do not.
+  const verifiedDone = await db.prepare("SELECT value FROM settings WHERE key = 'email_verified_backfill'").get();
+  if (!verifiedDone) try {
+    const r = await db.prepare("UPDATE users SET email_verified = 1 WHERE role = 'customer' AND invited = 0 AND email IS NOT NULL").run();
+    if (r.changes) console.log(`Email check: ${r.changes} existing client account(s) marked as proven.`);
+    await db.prepare("INSERT INTO settings (key,value) VALUES ('email_verified_backfill',?) ON CONFLICT(key) DO NOTHING").run(new Date().toISOString());
+  } catch (e) {
+    console.warn('Existing client emails could not be marked as proven:', e.message);
+  }
+  // Once: the old "hide a section from a role" switches become rights (see
+  // carryRolePerms). The marker was renamed because the first version of this
+  // step skipped the Academy and Classroom tab switches; a database that ran it
+  // runs the corrected one once more.
+  const rightsDone = await db.prepare("SELECT value FROM settings WHERE key = 'rights_from_role_perms_2026_12'").get();
+  if (!rightsDone) try {
+    await carryRolePerms();
+    await db.prepare("INSERT INTO settings (key,value) VALUES ('rights_from_role_perms_2026_12',?) ON CONFLICT(key) DO NOTHING").run(new Date().toISOString());
+  } catch (e) {
+    console.warn('Old section switches could not be carried over:', e.message);
+  }
+  // Every start: lay the carried-over role levels on the presets (see above).
+  try {
+    const rr = await db.prepare("SELECT value FROM settings WHERE key = 'role_rights'").get();
+    if (rr && rr.value) require('./rights').applyRoleOverrides(JSON.parse(rr.value));
+  } catch (e) {
+    console.warn('Role rights from the old switches could not be read:', e.message);
+  }
 
   // The half-day rule is gone — lateness is counted by its minutes however late
   // the morning was. Its two settings are now read by nothing, and left in place
@@ -791,9 +961,12 @@ const ready = (async () => {
   const { fixAttendanceTz, pruneAttendanceBefore } = require('./fix-attendance-tz');
   // Shifts from before the studio began keeping this properly, cleared at the
   // owner's instruction. Once, for this date — the key below says it is done.
+  // Only when PRUNE_ATTENDANCE_BEFORE is set on purpose: it used to default to
+  // 2026-10-01, so any database without the key — a restore, a new host — lost
+  // every earlier day the moment the server started.
   try {
-    const cut = process.env.PRUNE_ATTENDANCE_BEFORE || '2026-10-01';
-    const p = await pruneAttendanceBefore(db, cut);
+    const cut = process.env.PRUNE_ATTENDANCE_BEFORE;
+    const p = cut ? await pruneAttendanceBefore(db, cut) : { deleted: 0 };
     if (p.deleted) {
       console.log(`Attendance: removed ${p.deleted} row(s) dated before ${p.before}.`);
       for (const w of p.perPerson) console.log(`  ${w.name || 'unknown'}: ${w.n} day(s), ${w.first} to ${w.last}`);
@@ -946,7 +1119,11 @@ const ready = (async () => {
   // because from the release below a second payment for a month can only be made
   // on purpose, and nothing made after it is ever touched.
   const DUP_CUTOFF = '2026-10-03';
-  try {
+  // ...but run on every boot it also deleted genuine payments: two equal halves
+  // of one month, or rows a restore had just put back. So it runs until it has
+  // once seen the rows it was written for, and then never again.
+  const dupDone = await db.prepare("SELECT value FROM settings WHERE key = 'salary_dups_cleared'").get();
+  if (!dupDone) try {
     const rows = await db.prepare(`SELECT s.id, s.user_id, s.month, s.amount, s.created_at, u.name
       FROM salary_payments s JOIN users u ON u.id = s.user_id
       WHERE s.month IS NOT NULL AND s.month <> '' AND s.created_at < ?
@@ -964,6 +1141,9 @@ const ready = (async () => {
       console.log(`  dropped a repeat of ${d.name}'s ${normMonth(d.month) || d.month} salary (${d.amount}), keeping #${d.kept}`);
     }
     if (drop.length) console.log(`Salaries: ${drop.length} salary/salaries entered twice over were cleared.`);
+    // Done for good once the old rows have been looked at (an empty database has
+    // none yet, so the job stays open until they arrive).
+    if (rows.length) await db.prepare("INSERT INTO settings (key,value) VALUES ('salary_dups_cleared',?) ON CONFLICT(key) DO NOTHING").run(new Date().toISOString());
   } catch (e) {
     console.warn('Repeated salaries could not be cleared:', e.message);
   }
@@ -971,7 +1151,10 @@ const ready = (async () => {
   // Last, deliberately: months kept on paper go in after the old rows have been
   // cleared and the clock put right, so nothing just loaded is swept up by
   // either. Their times are already the studio's, and marked as such.
-  try {
+  // Only with APPLY_IMPORTS=1: the files write and remove rows by fixed id, which
+  // on any other database (a new host, a restore) are somebody else's rows.
+  // Every file in imports/ has already been applied on the studio's database.
+  if (process.env.APPLY_IMPORTS === '1') try {
     const { applyImports } = require('./apply-imports');
     for (const d of await applyImports(db)) {
       console.log(`Imported ${d.file}: ${d.written} row(s) added${d.skipped ? `, ${d.skipped} already there` : ''}${d.removed ? `, ${d.removed} removed` : ''}${d.copied ? `, ${d.copied} photo(s) put in place` : ''}.`);
@@ -986,4 +1169,4 @@ const ready = (async () => {
 // with it — so it is marked handled here. Whoever awaits it still gets the error.
 ready.catch(() => {});
 
-module.exports = { db, ready, hashPassword, verifyPassword, DB_PATH, normMonth };
+module.exports = { db, ready, hashPassword, verifyPassword, verifyPasswordAsync, DB_PATH, normMonth, carryRolePerms };

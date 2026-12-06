@@ -1,7 +1,7 @@
 'use strict';
 // Putting a backup back. Used by the Restore button in the app and by
 // restore-backup.js on a terminal, so both behave identically.
-const { db } = require('./db');
+const { db, carryRolePerms } = require('./db');
 
 // Not a hash of anything: verifyPassword splits on ":" and compares, so nothing
 // a person can type will ever match. The account exists but cannot be signed in
@@ -13,7 +13,7 @@ const NEEDS_RESET = 'restored:needs-a-new-password';
 const ORDER = [
   'settings', 'rounds', 'groups', 'users', 'enrollments', 'vendors', 'expense_types',
   'dresses', 'dress_fittings', 'dress_images', 'dress_updates', 'dress_payments',
-  'purchase_invoices', 'purchase_lines', 'expenses', 'payments', 'reminders',
+  'purchase_invoices', 'purchase_lines', 'expenses', 'expense_dresses', 'dress_hours', 'payments', 'reminders',
   'videos', 'homeworks', 'submissions', 'submission_images', 'quizzes', 'quiz_questions',
   'quiz_attempts', 'notes', 'dalia_posts', 'dalia_media', 'salaries', 'salary_payments',
   'absences', 'advances', 'adjustments', 'attendance', 'attendance_requests', 'leaves',
@@ -61,14 +61,18 @@ function tablesFrom(raw) {
 async function planFor(tables) {
   // One round trip for the table list, rather than one per table in the file.
   const have = new Set((await db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).map((r) => r.name));
-  const present = new Set(Object.keys(tables).filter((t) => Array.isArray(tables[t]) && tables[t].length));
+  // Sign-in material (sessions, login codes) is never put back, even from an
+  // older backup that still carried it.
+  const SECRET = new Set(['sessions', 'otps', 'webauthn_challenges', 'auth_throttle']);
+  const present = new Set(Object.keys(tables).filter((t) => !SECRET.has(t) && Array.isArray(tables[t]) && tables[t].length));
   return [...ORDER.filter((t) => present.has(t)), ...[...present].filter((t) => !ORDER.includes(t))].filter((t) => have.has(t));
 }
 
 // Rows whose id is already used are skipped, so restoring twice is safe and
 // restoring onto a database that has moved on cannot overwrite newer work.
 // replace:true overwrites those rows instead.
-async function restore(raw, { replace = false } = {}) {
+// by: who is restoring (a user id, or null from the terminal), for the rights log.
+async function restore(raw, { replace = false, by = null } = {}) {
   const tables = tablesFrom(raw);
   const plan = await planFor(tables);
   if (!plan.length) return { tables: [], written: 0, skipped: 0, needPassword: 0 };
@@ -82,12 +86,39 @@ async function restore(raw, { replace = false } = {}) {
       const cols = (await db.prepare(`PRAGMA table_info(${t})`).all()).map((c) => c.name);
       let w = 0;
       for (const row of tables[t]) {
+        // Overwriting a person who is already here: everything but her password.
+        // A backup has no passwords, so a plain REPLACE locked out every account
+        // it touched, the admin's included.
+        const cur = t === 'users' && replace && row.id != null
+          ? await tx.prepare('SELECT role, rights FROM users WHERE id=?').get(row.id) : null;
+        if (cur) {
+          // A backup from before rights existed has no rights column. If it puts
+          // her old role back, her stored extras were written against the other
+          // role's preset, so they go, as they do on PUT /api/users/:id.
+          if (row.rights === undefined && row.role !== undefined && row.role !== cur.role && cur.rights != null) row.rights = null;
+          const upd = cols.filter((c) => c !== 'id' && c !== 'password_hash' && row[c] !== undefined);
+          if (upd.length) {
+            const vals = upd.map((c) => (row[c] !== null && typeof row[c] === 'object' ? JSON.stringify(row[c]) : row[c]));
+            const r = await tx.prepare(`UPDATE users SET ${upd.map((c) => c + '=?').join(',')} WHERE id=?`).run(...vals, row.id);
+            if (r.changes) { written++; w++; } else skipped++;
+            // What a person may do changed without anyone using the rights
+            // screen: the rights history must still say so.
+            if (row.rights !== undefined) {
+              const now = row.rights !== null && typeof row.rights === 'object' ? JSON.stringify(row.rights) : row.rights;
+              if ((now ?? null) !== (cur.rights ?? null)) {
+                await tx.prepare('INSERT INTO rights_log (user_id,changed_by,old_rights,new_rights) VALUES (?,?,?,?)').run(row.id, by, cur.rights ?? null, now ?? null);
+              }
+            }
+          }
+          continue;
+        }
         // A backup never carries password hashes, and the column cannot be null:
         // without something here every person in the file is dropped on the floor.
         if (t === 'users' && row.password_hash === undefined) row.password_hash = NEEDS_RESET;
         const use = cols.filter((c) => row[c] !== undefined);
         if (!use.length) continue;
-        const sql = `INSERT OR ${replace ? 'REPLACE' : 'IGNORE'} INTO ${t} (${use.join(',')}) VALUES (${use.map(() => '?').join(',')})`;
+        // The rights history is only ever added to: a backup never rewrites it.
+        const sql = `INSERT OR ${replace && t !== 'rights_log' ? 'REPLACE' : 'IGNORE'} INTO ${t} (${use.join(',')}) VALUES (${use.map(() => '?').join(',')})`;
         // Nested objects (a dress's measurements) are stored as their JSON text.
         const vals = use.map((c) => (row[c] !== null && typeof row[c] === 'object' ? JSON.stringify(row[c]) : row[c]));
         const r = await tx.prepare(sql).run(...vals);
@@ -96,6 +127,13 @@ async function restore(raw, { replace = false } = {}) {
       perTable.push({ table: t, inFile: tables[t].length, written: w });
     }
   });
+  // An old backup carries the old "hide from a role" switches. They are turned
+  // into rights only once at start-up, and on a fresh database that has already
+  // happened with nothing to convert, so do it again for what just came back.
+  const rp = perTable.find((x) => x.table === 'role_perms');
+  if (rp && rp.written) {
+    try { await carryRolePerms(); } catch (e) { console.warn('Restored section switches could not be carried over:', e.message); }
+  }
   const needPassword = (await db.prepare('SELECT COUNT(*) c FROM users WHERE password_hash = ?').get(NEEDS_RESET)).c;
   return { tables: perTable, written, skipped, needPassword };
 }

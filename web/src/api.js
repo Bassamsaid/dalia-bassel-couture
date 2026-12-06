@@ -26,6 +26,27 @@ export function dayIn(d, tz) {
 export const today = () => dayIn(new Date(), STUDIO_TZ);
 
 export const dt = (s) => (s ? String(s).slice(0, 10) : '—');
+/* A date to be read on a list: "8 Oct", and "8 Oct 2025" when it is not this
+   year — fmtDay in the app in service, so both apps write a day the same way.
+   Inputs and forms keep the full date (dt above). */
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+export function fmtDay(s) {
+  if (!s) return '—';
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s));
+  if (!m) return String(s);
+  const mo = Number(m[2]), d = Number(m[3]);
+  if (!mo || mo > 12 || !d) return String(s);
+  return `${d} ${MON[mo - 1]}${m[1] === today().slice(0, 4) ? '' : ' ' + m[1]}`;
+}
+/* "Forbidden" and a dropped connection in plain words, as plainError does in
+   the app in service — the server's raw word is never shown as the message. */
+export function plainError(e) {
+  const msg = String((e && e.message) || e || '').trim();
+  if (/^forbidden$/i.test(msg)) return 'You do not have access to this. If you need it for your work, ask the studio to add it.';
+  if (/^unauthori[sz]ed$/i.test(msg)) return 'You are signed out. Please sign in again.';
+  if (!msg || /failed to fetch|networkerror|load failed|connection error|network request failed/i.test(msg)) return 'Could not load this. Check the internet and try again.';
+  return msg;
+}
 export const initials = (n) => (n || '?').trim().slice(0, 2).toUpperCase();
 export const roleLabel = (r) => ({ admin: 'Admin', manager: 'Manager', trainee: 'Student', staff: 'Staff', customer: 'Client', visitor: 'Visitor' }[r] || r);
 export const mediaUrl = (u) => (!u ? '' : (/^https?:\/\//.test(u) ? u : u.startsWith('/') ? u : '/uploads/' + u));

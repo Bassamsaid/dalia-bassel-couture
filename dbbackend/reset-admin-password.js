@@ -38,6 +38,8 @@ const email = process.argv[3];
   }
 
   const admin = admins[0];
-  await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(pw), admin.id);
+  await db.prepare('UPDATE users SET password_hash = ?, invited = 0 WHERE id = ?').run(hashPassword(pw), admin.id);
+  // A reset is often because someone else may have had it: sign out every device.
+  await db.prepare('DELETE FROM sessions WHERE user_id = ?').run(admin.id);
   console.log(`Password updated for ${admin.email} (${admin.name}). Sign in with the new one.`);
 })().catch((e) => { console.error('Could not reset the password:', e.message); process.exit(1); });
