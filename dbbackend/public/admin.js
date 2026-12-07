@@ -3,8 +3,8 @@
 
 /* Printed sheets open as a page of their own, without styles.css, and always on
    paper: they carry this fixed set of light colours (the light theme's values). */
-const PRINT_COLOURS = ':root{--paper:#fff;--ink:#360a20;--ink-soft:#5f3048;--sub:#734d60;--primary:#c2185b;'
-  + '--primary-ink:#9c1150;--cell-line:#f6dfe6;--cell-head:#fff2f5;--note-bg:#fdf8f7}';
+const PRINT_COLOURS = ':root{--paper:#fff;--ink:#14101a;--ink-soft:#453d55;--sub:#6b6478;--primary:#7c3aed;'
+  + '--primary-ink:#5b21b6;--cell-line:#e5dff4;--cell-head:#f3effc;--note-bg:#f8f7fc}';
 
 /* weekday chips for paid off-days (Egypt week: Sat first) */
 const WEEKDAYS_LABELS = [['saturday', 'Sat'], ['sunday', 'Sun'], ['monday', 'Mon'], ['tuesday', 'Tue'], ['wednesday', 'Wed'], ['thursday', 'Thu'], ['friday', 'Fri']];

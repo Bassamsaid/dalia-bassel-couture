@@ -16,124 +16,124 @@
   color-scheme:light;
   /* the phone's status bar (meta theme-color): app.js and web/src/main.jsx read
      this; only the pre-paint scripts in the two index.html files repeat it */
-  --theme-bar:#b0124f;
+  --theme-bar:#7c3aed;
   /* surfaces: page, cards, table cells, the soft fills behind things */
-  --bg:#fff3f2; --bg-rgb:255,243,242;
+  --bg:#f6f4fb; --bg-rgb:246,244,251;
   --card:#ffffff; --card-rgb:255,255,255;
-  --card-tint:#fff0f3; --card-tint-rgb:255,240,243;
-  --soft:#fde7ee;
-  --soft2:#fef0ea;
-  --tint:#fdebf1;
-  --zebra:#fffafa;
-  --row-gone:#fdf8f7;
-  --cell-head:#fff2f5;
-  --cell-line:#f6dfe6;
-  --rule:#e8bccb;
-  --well:#f9e6ec;
-  --bg-glow-1:#ffe4ee;
-  --bg-glow-2:#fff0e4;
-  --bg-top:#fffaf6;
-  --bg-bottom:#fff0f2;
+  --card-tint:#f7f4fd; --card-tint-rgb:247,244,253;
+  --soft:#eee9fb;
+  --soft2:#f7edf6;
+  --tint:#f1ecfc;
+  --zebra:#fbfaff;
+  --row-gone:#f8f7fc;
+  --cell-head:#f3effc;
+  --cell-line:#e5dff4;
+  --rule:#c9bde6;
+  --well:#ece6f8;
+  --bg-glow-1:#ece3fd;
+  --bg-glow-2:#f8e8f5;
+  --bg-top:#fbfaff;
+  --bg-bottom:#f2eefb;
   /* text and lines */
-  --ink:#360a20; --ink-rgb:54,10,32;
-  --ink-2:#4f1a36;
-  --ink-3:#5f3048;
-  --muted:#734d60; --muted-rgb:115,77,96;
-  --line:#f4d2df;
-  --chev:#cfa8b8;
-  --ph:#8a5a72;
+  --ink:#14101a; --ink-rgb:20,16,26;
+  --ink-2:#2a2335;
+  --ink-3:#453d55;
+  --muted:#6b6478; --muted-rgb:107,100,120;
+  --line:#e9e4f2;
+  --chev:#b9b0c8;
+  --ph:#a39bb0;
   /* brand: buttons, links, the gradient and its accents */
-  --primary:#c2185b; --primary-rgb:194,24,91;
-  --primary-2:#e0337e;
-  --primary-deep:#a8104d; --primary-deep-rgb:168,16,77;
-  --primary-mid:#d01f66; --primary-mid-rgb:208,31,102;
-  --primary-ink:#9c1150;
-  --primary-pale:#fde3ee;
-  --primary-line:#f7c0d6;
-  --accent:#d0365c; --accent-rgb:208,54,92;
-  --accent-deep:#b42a4c; --accent-deep-rgb:180,42,76;
-  --accent-ink:#ad2748; --accent-ink-rgb:173,39,72;
-  --ripple:#e0337e; --ripple-rgb:224,51,126;
-  --gold:#9a7232; --gold-rgb:154,114,50;
-  --gold-light:#eab57a;
-  --dress-deep:#7a1440;
-  --mat-2:#f08bb4;
+  --primary:#7c3aed; --primary-rgb:124,58,237;
+  --primary-2:#8b5cf6;
+  --primary-deep:#6d28d9; --primary-deep-rgb:109,40,217;
+  --primary-mid:#a24fd6; --primary-mid-rgb:162,79,214;
+  --primary-ink:#5b21b6;
+  --primary-pale:#f1ecfc;
+  --primary-line:#d9ccf7;
+  --accent:#e24a8b; --accent-rgb:226,74,139;
+  --accent-deep:#d63384; --accent-deep-rgb:214,51,132;
+  --accent-ink:#b02a6a; --accent-ink-rgb:176,42,106;
+  --ripple:#8b5cf6; --ripple-rgb:139,92,246;
+  --gold:#9a6b12; --gold-rgb:154,107,18;
+  --gold-light:#e8c37a;
+  --dress-deep:#5b21b6;
+  --mat-2:#c79bff;
   /* status: ok / warn / bad and their soft fills */
-  --ok:#23704f; --ok-rgb:35,112,79;
-  --ok-2:#2b8a60;
-  --ok-bright:#1f9d6b;
-  --ok-light:#5ed4a8;
-  --ok-deep:#0f3d2e;
-  --ok-soft:#e3f4ea;
+  --ok:#2f7a55; --ok-rgb:47,122,85;   /* a notch darker than the old #3f8f66: a figure in green on a white card has to pass AA */
+  --ok-2:#3cc483;
+  --ok-bright:#35b376;
+  --ok-light:#86e0b4;
+  --ok-deep:#1d4a35;
+  --ok-soft:#e2f1e8;
   --ok-bg:#eef8f2;
   --ok-line:#cde9d9;
-  --warn:#975c0c; --warn-rgb:151,92,12;
-  --warn-mark:#e8a840;
-  --warn-ink:#87510a;
-  --warn-soft:#fcefd9;
-  --warn-bg:#fef7ec;
-  --warn-line:#f1dec0;
-  --bad:#b3261e; --bad-rgb:179,38,30;
-  --bad-deep:#5c140e;
-  --bad-soft:#fde6e2;
-  --bad-bg:#fff3f0;
-  --bad-line:#f3cdc6;
-  --err-1:#a8261c;
-  --err-2:#c63d30;
-  --err-glow:#a8261c; --err-glow-rgb:168,38,28;
-  --mut-soft:#fbeaf0;
+  --warn:#c08a2a; --warn-rgb:192,138,42;
+  --warn-mark:#e8b55a;
+  --warn-ink:#9a6b12;
+  --warn-soft:#f8efd9;
+  --warn-bg:#fdf8ed;
+  --warn-line:#efe0bf;
+  --bad:#c62a4e; --bad-rgb:198,42,78;  /* likewise the old #d24b62 — money owed is the text that most has to be read */
+  --bad-deep:#7d2232;
+  --bad-soft:#f9e1e6;
+  --bad-bg:#fdf2f4;
+  --bad-line:#f1c7d0;
+  --err-1:#c23b52;
+  --err-2:#d8566c;
+  --err-glow:#c23b52; --err-glow-rgb:194,59,82;
+  --mut-soft:#efecf4;
   /* the rights levels in Configuration > Rights */
-  --lv-n-bg:#fbecf1;
-  --lv-n:#86596e;
+  --lv-n-bg:#efecf4;
+  --lv-n:#6b6478;
   --lv-o-bg:#f3e6f7; /* "own" rights level: violet on purpose — the one hue none of the other levels (grey, blue, green, amber, red) uses */
   --lv-o:#7a2a8c;
   --lv-v-bg:#e6f0fb;
   --lv-v:#2c6db3;
   /* shadow tint, the dimmed backdrop behind sheets, dark veils over photos */
-  --shadow-rgb:150,30,80;
-  --scrim:#2a0f1c; --scrim-rgb:42,15,28;
-  --overlay:#1f0a15; --overlay-rgb:31,10,21;
+  --shadow-rgb:90,60,150;
+  --scrim:#1a1226; --scrim-rgb:26,18,38;
+  --overlay:#140e1f; --overlay-rgb:20,14,31;
   /* the four colours of a dress's cost bar: materials, other costs, hours, profit */
-  --c-mat:#ebb35f;
-  --c-other:#8cb9dc;
-  --c-lab:#f4a3c4;
-  --c-profit:#5fbf90;
+  --c-mat:#f2b84b;
+  --c-other:#5bb8f0;
+  --c-lab:#c79bff;
+  --c-profit:#3cc483;
   /* the soft squares behind each app's icon */
-  --tile-dresses:#ffe1ec;
-  --tile-academy:#fde6f1;
+  --tile-dresses:#ede6fd;
+  --tile-academy:#f7e7f6;
   --tile-classroom:#e3effd;
-  --tile-hr:#e3f7ec;
-  --tile-payroll:#fff0d6;
-  --tile-finance:#ffe5df;
+  --tile-hr:#e2f3ea;
+  --tile-payroll:#fbf0d8;
+  --tile-finance:#f9e6ee;
   --tile-purchases:#e9f3e0;
-  --tile-feed:#ffe9f0;
-  --tile-me:#ffeee6;
-  --tile-messages:#e0f4f6;
-  --tile-members:#fbe4ec;
-  --tile-settings:#fdece6;
+  --tile-feed:#f3e9fd;
+  --tile-me:#eeebf8;
+  --tile-messages:#e0f2f6;
+  --tile-members:#f1e8fb;
+  --tile-settings:#edeaf6;
   /* section colours: [start, end, glow] of the coloured icons per page */
   --teal:#0f766e; --teal-rgb:15,118,110;
   --teal-2:#14b8a6;
   --teal-soft:#5eead4;
-  --sec-rounds:#a8104d; --sec-rounds-rgb:168,16,77;
-  --sec-rounds-2:#f3a3c3;
-  --sec-members:#8e1a4f; --sec-members-rgb:142,26,79;
-  --sec-members-2:#eaa6c2;
+  --sec-rounds:#7c3aed; --sec-rounds-rgb:124,58,237;
+  --sec-rounds-2:#c4b0f7;
+  --sec-members:#6d28d9; --sec-members-rgb:109,40,217;
+  --sec-members-2:#bba6f2;
   --sec-finance:#b3873a; --sec-finance-rgb:179,135,58;
   --sec-finance-2:#e8c477;
   --sec-courses:#2563eb; --sec-courses-rgb:37,99,235;
   --sec-courses-2:#7ea8ff;
-  --sec-homework-2:#f5a9c8;
+  --sec-homework-2:#d9b8f5;
   --sec-quizzes:#0f8f80; --sec-quizzes-rgb:15,143,128;
   --sec-quizzes-2:#5ed4c6;
-  --sec-dresses-2:#f4a0c0;
-  --sec-dalia-2:#f7b6cf;
-  --sec-attendance:#d02f6a; --sec-attendance-rgb:208,47,106;
-  --sec-attendance-2:#f7a1c0;
+  --sec-dresses-2:#c79bff;
+  --sec-dalia-2:#d7b3f3;
+  --sec-attendance:#d63384; --sec-attendance-rgb:214,51,132;
+  --sec-attendance-2:#f0a8cc;
   --sec-notes:#c2622a; --sec-notes-rgb:194,98,42;
   --sec-notes-2:#f3a97a;
-  --sec-about-2:#cfa8b8;
-  --sec-clients-2:#f2a8c6;
+  --sec-about-2:#b9b0c8;
+  --sec-clients-2:#e9a9d4;
   --sec-margin:#0d8a5f; --sec-margin-rgb:13,138,95;
   --sec-margin-2:#6ee7b7;
   --sec-expenses:#1f6f8b; --sec-expenses-rgb:31,111,139;
@@ -144,13 +144,14 @@
   --on-primary:#ffffff; --on-primary-rgb:255,255,255; /* text and icons on a filled primary / status / gradient surface */
   --on-photo:#ffffff; --on-photo-rgb:255,255,255; /* text and marks over a photo: stays light in both themes */
   --sheen-rgb:255,255,255;          /* the soft glow in the corner of a coloured card */
-  --track:rgba(54,10,32,.08);         /* the empty part of a thin progress bar */
-  --shade-rgb:54,10,32;              /* a faint darkening: pressed rows, quiet fills */
-  /* the one brand gradient (buttons, hero, active chip) and the soft one behind stat cards */
-  --grad-from:#b0124f; --grad-to:#d6246a;
-  --grad-soft-to:#fff0f3;
-  --c-lab-hero:#f4a3c4;               /* "hours" in the cost bar on the filled dress hero */
-  --grad:linear-gradient(135deg,var(--grad-from) 0%,var(--grad-to) 100%);
+  --track:rgba(20,16,26,.08);         /* the empty part of a thin progress bar */
+  --shade-rgb:20,16,26;              /* a faint darkening: pressed rows, quiet fills */
+  /* the one brand gradient (buttons, hero, active chip) and the soft one behind stat cards.
+     Three stops, as it always was: purple into orchid into pink. */
+  --grad-from:#7c3aed; --grad-to:#e24a8b;
+  --grad-soft-to:#f3eefc;
+  --c-lab-hero:#c79bff;               /* "hours" in the cost bar on the filled dress hero */
+  --grad:linear-gradient(135deg,var(--grad-from) 0%,var(--primary-mid) 45%,var(--grad-to) 100%);
   --grad-soft:linear-gradient(135deg,var(--card) 0%,var(--grad-soft-to) 100%);
   --shadow:0 10px 30px rgba(var(--shadow-rgb),.10); --shadow-sm:0 4px 14px rgba(var(--shadow-rgb),.07);
   /* type: Cormorant Garamond for display, Inter for everything else
@@ -159,128 +160,128 @@
   --sans:"Inter",-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,system-ui,"Helvetica Neue",Arial,sans-serif;
   --r:16px;
 }
-/* Peony Pop after dark (berry-black, neon-soft pink). Screen only: whatever is printed stays on white paper. */
+/* The same palette after dark (indigo-black, soft violet). Screen only: whatever is printed stays on white paper. */
 @media screen{
 :root[data-theme="dark"]{
   color-scheme:dark;
-  --theme-bar:#1a0b14;
+  --theme-bar:#141020;
   /* surfaces: page, cards, table cells, the soft fills behind things */
-  --bg:#1a0b14; --bg-rgb:26,11,20;
-  --card:#2a1020; --card-rgb:42,16,32;
-  --card-tint:#321426; --card-tint-rgb:50,20,38;
-  --soft:#35182b;
-  --soft2:#351b27;
-  --tint:#38192d;
-  --zebra:#2c1322;
-  --row-gone:#200d18;
-  --cell-head:#331628;
-  --cell-line:#48233a;
-  --rule:#704058;
-  --well:#35182b;
-  --bg-glow-1:#301226;
-  --bg-glow-2:#2a1019;
-  --bg-top:#22101b;
-  --bg-bottom:#27101d;
+  --bg:#141020; --bg-rgb:20,16,32;
+  --card:#1e1830; --card-rgb:30,24,48;
+  --card-tint:#241d3a; --card-tint-rgb:36,29,58;
+  --soft:#2a2144;
+  --soft2:#2b2040;
+  --tint:#2c2348;
+  --zebra:#191426;
+  --row-gone:#171224;
+  --cell-head:#241d3a;
+  --cell-line:#362c52;
+  --rule:#5b4b86;
+  --well:#2a2144;
+  --bg-glow-1:#241a44;
+  --bg-glow-2:#2a1838;
+  --bg-top:#1a1428;
+  --bg-bottom:#1d1733;
   /* text and lines */
-  --ink:#fcecf3; --ink-rgb:252,236,243;
-  --ink-2:#f2d7e3;
-  --ink-3:#dfbfce;
-  --muted:#d1a6ba; --muted-rgb:209,166,186;
-  --line:#52223f;
-  --chev:#8f6879;
-  --ph:#9e7c8c;
+  --ink:#ece9f8; --ink-rgb:236,233,248;
+  --ink-2:#dcd6f0;
+  --ink-3:#c3bbdf;
+  --muted:#a9a1c4; --muted-rgb:169,161,196;
+  --line:#352b52;
+  --chev:#7a709c;
+  --ph:#8980a8;
   /* brand: buttons, links, the gradient and its accents */
-  --primary:#ff8cc0; --primary-rgb:255,140,192;
-  --primary-2:#ffa8d0;
-  --primary-deep:#ff7ab5; --primary-deep-rgb:255,122,181;
-  --primary-mid:#ff85bb; --primary-mid-rgb:255,133,187;
-  --primary-ink:#ffd3e6;
-  --primary-pale:#401832;
-  --primary-line:#7a3155;
-  --accent:#ff9aa8; --accent-rgb:255,154,168;
-  --accent-deep:#ff8a9b; --accent-deep-rgb:255,138,155;
-  --accent-ink:#ffadb9; --accent-ink-rgb:255,173,185;
-  --ripple:#ff8cc0; --ripple-rgb:255,140,192;
-  --gold:#b8925c; --gold-rgb:184,146,92;
-  --gold-light:#f0c48e;
-  --dress-deep:#8a2a58;
-  --mat-2:#ffb0d0;
+  --primary:#a78bfa; --primary-rgb:167,139,250;
+  --primary-2:#c4b5fd;
+  --primary-deep:#9575f5; --primary-deep-rgb:149,117,245;
+  --primary-mid:#bd8df0; --primary-mid-rgb:189,141,240;
+  --primary-ink:#ddd0ff;
+  --primary-pale:#2e2450;
+  --primary-line:#54407f;
+  --accent:#f472b6; --accent-rgb:244,114,182;
+  --accent-deep:#ec5fa8; --accent-deep-rgb:236,95,168;
+  --accent-ink:#f9a8d4; --accent-ink-rgb:249,168,212;
+  --ripple:#a78bfa; --ripple-rgb:167,139,250;
+  --gold:#c6a260; --gold-rgb:198,162,96;
+  --gold-light:#f0cf96;
+  --dress-deep:#5b21b6;
+  --mat-2:#d4b5ff;
   /* status: ok / warn / bad and their soft fills */
   --ok:#6fcf97; --ok-rgb:111,207,151;
   --ok-2:#8fdcae;
   --ok-bright:#7fd0a0;
   --ok-light:#a8ecc6;
   --ok-deep:#3f9a6c;
-  --ok-soft:#16302a;
-  --ok-bg:#18302a;
-  --ok-line:#2c5a44;
+  --ok-soft:#18302c;
+  --ok-bg:#1a302c;
+  --ok-line:#2c5a46;
   --warn:#f2a03c; --warn-rgb:242,160,60;
   --warn-mark:#f2a03c;
   --warn-ink:#f5ad55;
-  --warn-soft:#3d2414;
-  --warn-bg:#2e1a16;
-  --warn-line:#5a4628;
+  --warn-soft:#3a2a18;
+  --warn-bg:#2c2019;
+  --warn-line:#56462c;
   --bad:#ff7d70; --bad-rgb:255,125,112;
   --bad-deep:#d4544a;
-  --bad-soft:#42181a;
-  --bad-bg:#2e1215;
-  --bad-line:#702a2a;
+  --bad-soft:#3e1e24;
+  --bad-bg:#2c181f;
+  --bad-line:#6a2e36;
   --err-1:#f56a5e;
   --err-2:#ff9286;
-  --err-glow:#5c1a16; --err-glow-rgb:92,26,22;
-  --mut-soft:#38202d;
+  --err-glow:#561e22; --err-glow-rgb:86,30,34;
+  --mut-soft:#2a2340;
   /* the rights levels in Configuration > Rights */
-  --lv-n-bg:#38202d;
-  --lv-n:#b59ba8;
+  --lv-n-bg:#2a2340;
+  --lv-n:#a9a1c4;
   --lv-o-bg:#2e1f3d;
   --lv-o:#d9b8ff;
   --lv-v-bg:#1f2a33;
   --lv-v:#8fb8dc;
   /* shadow tint, the dimmed backdrop behind sheets, dark veils over photos */
   --shadow-rgb:0,0,0;
-  --scrim:#080306; --scrim-rgb:8,3,6;
-  --overlay:#0e050a; --overlay-rgb:14,5,10;
+  --scrim:#06040c; --scrim-rgb:6,4,12;
+  --overlay:#0b0817; --overlay-rgb:11,8,23;
   /* the four colours of a dress's cost bar: materials, other costs, hours, profit */
   --c-mat:#e8b85a;
   --c-other:#7fb6d6;
-  --c-lab:#f7a1c6;
+  --c-lab:#c4a5ff;
   --c-profit:#6fcf97;
   /* the soft squares behind each app's icon */
-  --tile-dresses:#401830;
-  --tile-academy:#3c1830;
+  --tile-dresses:#2e2450;
+  --tile-academy:#331f48;
   --tile-classroom:#1f2a33;
   --tile-hr:#1d2e24;
   --tile-payroll:#332a1a;
-  --tile-finance:#3a201d;
+  --tile-finance:#331c3a;
   --tile-purchases:#252e1f;
-  --tile-feed:#3d1a2d;
-  --tile-me:#3c1e26;
+  --tile-feed:#2d1f48;
+  --tile-me:#2a2340;
   --tile-messages:#1c2d2e;
-  --tile-members:#361a28;
-  --tile-settings:#382024;
+  --tile-members:#2b1f44;
+  --tile-settings:#272140;
   /* section colours: [start, end, glow] of the coloured icons per page */
   --teal:#3a9a8f; --teal-rgb:58,154,143;
   --teal-2:#4fa89b;
   --teal-soft:#72b8ac;
-  --sec-rounds:#ff7ab5; --sec-rounds-rgb:255,122,181;
-  --sec-rounds-2:#ffc4dd;
-  --sec-members:#f08cb8; --sec-members-rgb:240,140,184;
-  --sec-members-2:#ffcfe2;
+  --sec-rounds:#a78bfa; --sec-rounds-rgb:167,139,250;
+  --sec-rounds-2:#d4c6ff;
+  --sec-members:#b79af8; --sec-members-rgb:183,154,248;
+  --sec-members-2:#ddd0ff;
   --sec-finance:#c8a052; --sec-finance-rgb:200,160,82;
   --sec-finance-2:#ecd29a;
   --sec-courses:#5a8cc8; --sec-courses-rgb:90,140,200;
   --sec-courses-2:#9fc0e6;
-  --sec-homework-2:#ffb3cf;
+  --sec-homework-2:#d4b5ff;
   --sec-quizzes:#45a596; --sec-quizzes-rgb:69,165,150;
   --sec-quizzes-2:#8fdccd;
-  --sec-dresses-2:#ffadcb;
-  --sec-dalia-2:#ffc4dd;
-  --sec-attendance:#f0709d; --sec-attendance-rgb:240,112,157;
-  --sec-attendance-2:#ffb8d0;
+  --sec-dresses-2:#c9b0ff;
+  --sec-dalia-2:#d4c6ff;
+  --sec-attendance:#ec5fa8; --sec-attendance-rgb:236,95,168;
+  --sec-attendance-2:#f9b4d6;
   --sec-notes:#d0844f; --sec-notes-rgb:208,132,79;
   --sec-notes-2:#f0b48c;
-  --sec-about-2:#9e7c8c;
-  --sec-clients-2:#ffb3cf;
+  --sec-about-2:#8980a8;
+  --sec-clients-2:#f2b0da;
   --sec-margin:#4aa878; --sec-margin-rgb:74,168,120;
   --sec-margin-2:#9fe6c2;
   --sec-expenses:#5a9ab5; --sec-expenses-rgb:90,154,181;
@@ -288,15 +289,15 @@
   --sec-vendors:#4a9ab0; --sec-vendors-rgb:74,154,176;
   --sec-vendors-2:#9fe0ec;
   /* on top of colour */
-  --on-primary:#2a1020; --on-primary-rgb:42,16,32; /* text and icons on a filled primary / status / gradient surface */
-  --on-photo:#fcecf3; --on-photo-rgb:252,236,243; /* text and marks over a photo: stays light in both themes */
-  --sheen-rgb:255,214,232;          /* the soft glow in the corner of a coloured card */
-  --track:rgba(252,236,243,.08);          /* the empty part of a thin progress bar */
-  --shade-rgb:252,236,243;                /* a faint darkening: pressed rows, quiet fills */
+  --on-primary:#1e1830; --on-primary-rgb:30,24,48; /* text and icons on a filled primary / status / gradient surface */
+  --on-photo:#ece9f8; --on-photo-rgb:236,233,248; /* text and marks over a photo: stays light in both themes */
+  --sheen-rgb:214,200,255;          /* the soft glow in the corner of a coloured card */
+  --track:rgba(236,233,248,.08);          /* the empty part of a thin progress bar */
+  --shade-rgb:236,233,248;                /* a faint darkening: pressed rows, quiet fills */
   /* the one brand gradient (buttons, hero, active chip) and the soft one behind stat cards */
-  --grad-from:#ff7ab5; --grad-to:#ffa0b0;
-  --grad-soft-to:#331628;
-  --c-lab-hero:#8a1f52;               /* "hours" in the cost bar on the filled dress hero */
+  --grad-from:#9575f5; --grad-to:#ec5fa8;
+  --grad-soft-to:#241d3a;
+  --c-lab-hero:#5b21b6;               /* "hours" in the cost bar on the filled dress hero */
 }
 }
 
@@ -433,7 +434,7 @@ textarea{min-height:80px;resize:vertical}
    primary (no gradient, no glow). 2: .btn.sec, an ink outline. 3: .btn.ghost,
    a text action with a quiet underline. .btn.danger is the outline in red. */
 .btn{position:relative;overflow:hidden;display:inline-flex;align-items:center;justify-content:center;gap:6px;
-  background:var(--primary);color:var(--on-primary);border:none;border-radius:11px;padding:13px 18px;font:inherit;font-weight:600;
+  background:var(--grad);color:var(--on-primary);border:none;border-radius:11px;padding:13px 18px;font:inherit;font-weight:600;
   cursor:pointer;width:100%;transition:transform .12s;letter-spacing:.8px;text-transform:uppercase;
   font-size:13px;box-shadow:none}
 .btn:active{transform:scale(.98)}
@@ -2336,7 +2337,7 @@ details.more[open] .more-ic .ic-svg:last-child{display:block}
 .chip::after{content:"";position:absolute;inset:-6px -4px}
 /* a hairline between two questions sharing one row */
 .chip-sep{flex:0 0 1px;align-self:center;width:1px;height:16px;background:var(--line);margin:0 2px}
-.chip.active,.chip.on{background:var(--primary);color:var(--on-primary);border-color:var(--primary)}
+.chip.active,.chip.on{background:var(--grad);color:var(--on-primary);border-color:transparent}
 .chip-f{color:var(--primary);border-color:var(--primary-line)}
 .chip-f.has{background:var(--tint);border-color:var(--primary-2);color:var(--primary)}
 .chip .ct{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--primary);color:var(--on-primary);font-size:11px;
