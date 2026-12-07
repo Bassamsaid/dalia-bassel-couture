@@ -1,10 +1,32 @@
 import { useEffect, useState } from 'react';
-import { GET, POST, today, dt, toast, STUDIO_TZ } from '../api.js';
+import { GET, POST, today, fmtDay, plainError, toast, STUDIO_TZ } from '../api.js';
 import { attMins, fmtDur, clockIn, runningSince, shift, dayMarks, markPills, hhmmOf, getPosition } from '../shiftRules.js';
 import FormModal from '../FormModal.jsx';
+import LogHours, { hoursOffer } from '../LogHours.jsx';
+import { Ic, Pill, Empty, ErrorBlock, ListRow, Kpis } from '../ui.jsx';
 
+/* the one status pill of the app in service (pillHtml): an off day grey,
+   overtime and on time green, late red */
+const PILL_KIND = { off: 'muted', over: 'ok', ok: 'ok', late: 'bad' };
 function Pills({ marks }) {
-  return <div className="d-pills">{markPills(marks).map(([k, label], i) => <span key={i} className={'d-pill ' + k}>{label}</span>)}</div>;
+  return <div className="d-pills">{markPills(marks).map(([k, label], i) => <Pill key={i} text={label} kind={PILL_KIND[k]} />)}</div>;
+}
+/* "Monday", for the day on a row, as weekdayName() in the app in service */
+const WEEKDAY = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function weekdayName(date) {
+  const d = new Date(String(date) + 'T12:00:00Z');
+  return isNaN(d) ? '' : WEEKDAY[d.getUTCDay()];
+}
+
+/* The page's heading, as headRow() draws it in the app in service: the name
+   in the serif, large, under the top bar. The way back is the arrow in the bar
+   and Apps along the bottom. */
+function Head({ title }) {
+  return (
+    <div className="app-head page-head">
+      <h2 className="app-head-t t-page" dir="auto">{title}</h2>
+    </div>
+  );
 }
 
 /* Her day: where it stands now, what it has come to this month, and the days
@@ -15,12 +37,27 @@ export default function MyCheck({ user, cfg, go }) {
   const [now, setNow] = useState(() => new Date());
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState(null);
+  // after a check-out: which dress was the day spent on (one tap, or Skip)
+  const [hours, setHours] = useState(null);
+  // a list that could not be fetched shows an error with Try again, not a spinner for ever
+  const [loadErr, setLoadErr] = useState(null);
 
-  const load = () => GET('/api/attendance?mine=1').then(setAtt).catch((e) => toast(e.message, 'error'));
+  const load = () => GET('/api/attendance?mine=1')
+    .then((a) => { setLoadErr(null); setAtt(a); })
+    .catch((e) => { if (att) toast(plainError(e), 'error'); else setLoadErr(e); });
   useEffect(() => { load(); }, []);
   useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
 
-  if (!att) return <div className="spinner" />;
+  if (!att) {
+    return (
+      <>
+        <Head title="My day" />
+        {loadErr
+          ? <ErrorBlock error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />
+          : <div className="spinner" />}
+      </>
+    );
+  }
 
   const s = shift(cfg, user);
   const rec = att.find((a) => a.date === today());
@@ -52,26 +89,24 @@ export default function MyCheck({ user, cfg, go }) {
     }
     setBusy(true);
     try {
-      let body = {};
+      // the button she pressed, so a retried request can never flip in to out
+      const body = { intent: st === 'out' ? 'in' : 'out' };
       if (cfg.geo_enabled === '1' && cfg.geo_lat) {
         toast('Getting your location…');
-        try { const pos = await getPosition(); body = { lat: pos.coords.latitude, lng: pos.coords.longitude }; }
+        try { const pos = await getPosition(); body.lat = pos.coords.latitude; body.lng = pos.coords.longitude; }
         catch (e) { toast(e.code === 1 ? 'Please allow location to check in' : 'Could not get your location — try again'); return; }
       }
       const r = await POST('/api/attendance/check', body);
-      toast(r.action === 'in' ? 'Checked in ✓' : r.action === 'out' ? 'Checked out ✓' : 'Done');
+      toast({ in: 'Checked in ✓', out: 'Checked out ✓', already_in: `Already checked in at ${r.time}`, already_out: `Already checked out at ${r.time}` }[r.action] || 'Done');
       await load();
-    } catch (e) { toast(e.message, 'error'); } finally { setBusy(false); }
+      // the check-out is already written; the offer can only add to it, never stop it
+      if (r.action === 'out') hoursOffer(user).then((o) => { if (o) setHours(o); });
+    } catch (e) { toast(plainError(e), 'error'); } finally { setBusy(false); }
   };
 
   return (
     <>
-      {user.role === 'admin' && (
-        <div className="row" style={{ marginBottom: 4 }}>
-          <button className="btn sec sm" onClick={() => go('home')}>‹ Back to admin</button>
-        </div>
-      )}
-      <div className="page-title">🕒 {user.role === 'admin' ? 'My day' : `Welcome, ${user.name}`}</div>
+      <Head title="My day" />
 
       <div className="card checkin">
         <div className="ck-clock">{clockIn(now, STUDIO_TZ)}</div>
@@ -82,10 +117,10 @@ export default function MyCheck({ user, cfg, go }) {
         </div>
 
         {st === 'done'
-          ? <div className="ck-ring done"><span className="ic">✓</span><span className="lbl">Done</span></div>
+          ? <div className="ck-ring done"><span className="ic"><Ic name="check" /></span><span className="lbl">Done</span></div>
           : (
             <button className={'ck-ring ' + st} onClick={check} disabled={busy}>
-              <span className="ic">{st === 'out' ? '🕒' : '👋'}</span>
+              <span className="ic"><Ic name={st === 'out' ? 'clock' : 'log-out'} /></span>
               <span className="lbl">{st === 'out' ? 'Check in' : 'Check out'}</span>
             </button>
           )}
@@ -96,7 +131,7 @@ export default function MyCheck({ user, cfg, go }) {
             <div className="run-k">Working since {rec.check_in}</div>
             <div className="run-t">{runningSince(rec.check_in)}</div>
             {marks && marks.late
-              ? <div className="d-pills"><span className="d-pill late">Came in {fmtDur(marks.late)} late</span></div>
+              ? <div className="d-pills"><Pill text={`Came in ${fmtDur(marks.late)} late`} kind="bad" /></div>
               : null}
           </div>
         )}
@@ -115,8 +150,8 @@ export default function MyCheck({ user, cfg, go }) {
       {/* The owner has nobody to ask — she is who the others ask — so she puts
           her own day right. Everybody else asks, and waits to be approved. */}
       {user.role === 'admin'
-        ? <button className="btn ghost sm" style={{ margin: '0 0 14px' }} onClick={() => setForm('fix')}>✎ Forgot to check in/out? Put the day right</button>
-        : <button className="btn ghost sm" style={{ margin: '0 0 14px' }} onClick={() => setForm('ask')}>🕒 Forgot to check in/out? Request a manual log</button>}
+        ? <button type="button" className="btn ghost sm ck-fix" onClick={() => setForm('fix')}><Ic name="pen" size={16} cls="ic-lead" />Forgot to check in/out? Put the day right</button>
+        : <button type="button" className="btn ghost sm ck-fix" onClick={() => setForm('ask')}><Ic name="clock" size={16} cls="ic-lead" />Forgot to check in/out? Request a manual log</button>}
 
       {form === 'fix' && (
         <FormModal heading="Put the day right" onClose={() => setForm(null)}
@@ -144,36 +179,29 @@ export default function MyCheck({ user, cfg, go }) {
           }} />
       )}
 
+      {hours && (
+        <LogHours user={user} cfg={cfg} list={hours.list} prefillMinutes={hours.minutes} fromCheckout
+          onClose={() => setHours(null)} />
+      )}
+
       <div className="sec-title">This month</div>
-      <div className="grid g2" style={{ marginBottom: 14 }}>
-        <div className="stat" style={{ '--c1': '#d24b62', '--c2': '#f0a3b0', '--glow': '210,75,98' }}>
-          <div className="n" style={{ color: lateTotal ? 'var(--bad)' : 'var(--ok)' }}>{fmtDur(lateTotal)}</div>
-          <div className="l">Late · {lateDays} day{lateDays === 1 ? '' : 's'}</div>
-        </div>
-        <div className="stat" style={{ '--c1': '#2f9d66', '--c2': '#7fd3a6', '--glow': '47,157,102' }}>
-          <div className="n" style={{ color: 'var(--ok)' }}>{fmtDur(overTotal)}</div>
-          <div className="l">Overtime</div>
-        </div>
-      </div>
+      {/* the same two tiles kpis() draws in the app in service, class for class */}
+      <Kpis cells={[
+        [`Late · ${lateDays} day${lateDays === 1 ? '' : 's'}`, fmtDur(lateTotal), lateTotal ? 'bad' : 'ok'],
+        ['Overtime', fmtDur(overTotal), 'ok'],
+      ]} />
 
       <div className="sec-title">Recent</div>
-      <div className="card">
-        {att.length ? att.slice(0, 30).map((a) => {
-          const m = dayMarks(a, cfg, user);
-          return (
-            <div className="item" key={a.id}>
-              <div className="av">{a.check_out ? '✓' : (a.check_in ? '◐' : '—')}</div>
-              <div className="main">
-                <div className="nm">{dt(a.date)}</div>
-                <div className="sub">In {a.check_in || '—'} · Out {a.check_out || '—'}</div>
-                <Pills marks={m} />
-              </div>
-              {(a.check_in && a.check_out)
-                ? <div className="sub" style={{ fontWeight: 800, color: 'var(--ink)' }}>{fmtDur(attMins(a.check_in, a.check_out))}</div>
-                : null}
-            </div>
-          );
-        }) : <div className="empty"><div className="ic">🕒</div><div>No records yet</div></div>}
+      {/* the day as "8 Oct · Monday", the times under it with the marks as
+          pills on their own line, the hours on the right — listRow() there */}
+      <div className="card list">
+        {att.length ? att.slice(0, 30).map((a) => (
+          <ListRow key={a.id}
+            icon={a.check_out ? 'check' : (a.check_in ? '◐' : '—')}
+            title={`${fmtDay(a.date)} · ${weekdayName(a.date)}`}
+            sub={<>In {a.check_in || '—'} · Out {a.check_out || '—'}<Pills marks={dayMarks(a, cfg, user)} /></>}
+            amount={(a.check_in && a.check_out) ? fmtDur(attMins(a.check_in, a.check_out)) : ''} />
+        )) : <Empty msg="No records yet" icon="clock" sm />}
       </div>
     </>
   );

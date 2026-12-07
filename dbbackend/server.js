@@ -6,12 +6,15 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const tls = require('node:tls');
 const { URL } = require('node:url');
-const { db, ready, hashPassword, verifyPassword, DB_PATH, normMonth } = require('./db');
+const { db, ready, hashPassword, verifyPassword, verifyPasswordAsync, DB_PATH, normMonth } = require('./db');
 const { restore } = require('./restore');
 const { fixAttendanceTz } = require('./fix-attendance-tz');
 const store = require('./storage');
 const { writeZip } = require('./zip');
 const webauthn = require('./webauthn');
+const rights = require('./rights');
+const { ROUTES } = require('./access');
+const { can, level, onlyOwn, seesClients, seesMoney } = rights;
 
 // Sending mail. A serverless function usually cannot open a raw socket on port
 // 465, so where RESEND_API_KEY is set the mail goes over plain HTTPS instead;
@@ -90,7 +93,7 @@ const MIME = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
   '.gif': 'image/gif', '.svg': 'image/svg+xml', '.webp': 'image/webp',
   '.ico': 'image/x-icon', '.mp4': 'video/mp4', '.webm': 'video/webm',
-  '.mov': 'video/quicktime',
+  '.mov': 'video/quicktime', '.woff2': 'font/woff2',
 };
 
 // ---------- helpers ----------
@@ -112,15 +115,67 @@ function parseCookies(req) {
   h.split(';').forEach((p) => { const i = p.indexOf('='); if (i > -1) out[p.slice(0, i).trim()] = decodeURIComponent(p.slice(i + 1).trim()); });
   return out;
 }
+// A sign-in lasts 30 days, the same as the cookie that carries it.
+const SESSION_DAYS = 30;
 async function getUser(req) {
   const token = parseCookies(req).sid;
   if (!token) return null;
   const s = await db.prepare('SELECT * FROM sessions WHERE token=?').get(token);
   if (!s) return null;
+  // The browser forgets the cookie after 30 days; the server forgets it too, so
+  // a copied token stops working on its own.
+  if (Date.parse(String(s.created_at).replace(' ', 'T') + 'Z') < Date.now() - SESSION_DAYS * 864e5) {
+    await db.prepare('DELETE FROM sessions WHERE token=?').run(token);
+    return null;
+  }
   // Her own hours travel with her, so the check-in screen measures her day the
   // way the salary sheet does rather than against the studio's nine o'clock.
-  return await db.prepare('SELECT id,name,email,phone,role,round_id,group_id,job_title,base_salary,hire_date,active,avatar,off_days,unpaid_off_days,shift_start,shift_end FROM users WHERE id=?').get(s.user_id) || null;
+  const u = await db.prepare('SELECT id,name,email,phone,role,round_id,group_id,job_title,base_salary,hire_date,active,avatar,off_days,unpaid_off_days,shift_start,shift_end,rights FROM users WHERE id=?').get(s.user_id);
+  // Someone taken off the team is out at once, not when her cookie runs out.
+  if (!u || !u.active) return null;
+  // What she may do, worked out once per request: her role's preset with the
+  // admin's changes for her on top (rights.js).
+  u.rights_custom = !!u.rights;
+  u.rights = rights.effectiveRights(u);
+  return u;
 }
+
+// Open a session and return the cookie that carries it. Secure whenever the
+// page came over https, so the cookie never travels unencrypted.
+async function startSession(req, userId) {
+  const token = crypto.randomBytes(24).toString('hex');
+  await db.prepare('INSERT INTO sessions (token,user_id) VALUES (?,?)').run(token, userId);
+  const https = (String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || (req.socket.encrypted ? 'https' : 'http')) === 'https';
+  return `sid=${token}; HttpOnly; Path=/; Max-Age=${SESSION_DAYS * 86400}; SameSite=Lax${https ? '; Secure' : ''}`;
+}
+// Sign someone out everywhere (a new password, a deactivated account), keeping
+// the device that made the change signed in if it is hers.
+async function endSessions(userId, keepToken) {
+  if (keepToken) await db.prepare('DELETE FROM sessions WHERE user_id=? AND token<>?').run(userId, keepToken);
+  else await db.prepare('DELETE FROM sessions WHERE user_id=?').run(userId);
+}
+
+// ---------- guessing limits ----------
+// Counted in the database, not in memory, so it holds across restarts and
+// across every server instance.
+function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '?';
+}
+// true when this key has used up its tries for the window
+async function throttled(key, max, minutes) {
+  const r = await db.prepare('SELECT count, window_start FROM auth_throttle WHERE key=?').get(key);
+  if (!r) return false;
+  if (Date.parse(r.window_start) < Date.now() - minutes * 60000) return false;
+  return r.count >= max;
+}
+async function throttleHit(key, minutes) {
+  const r = await db.prepare('SELECT count, window_start FROM auth_throttle WHERE key=?').get(key);
+  const fresh = !r || Date.parse(r.window_start) < Date.now() - minutes * 60000;
+  if (fresh) await db.prepare('INSERT INTO auth_throttle (key,count,window_start) VALUES (?,1,?) ON CONFLICT(key) DO UPDATE SET count=1, window_start=excluded.window_start').run(key, new Date().toISOString());
+  else await db.prepare('UPDATE auth_throttle SET count=count+1 WHERE key=?').run(key);
+}
+async function throttleClear(key) { await db.prepare('DELETE FROM auth_throttle WHERE key=?').run(key); }
+const TOO_MANY = 'Too many tries. Wait 15 minutes and try again.';
 // Save a base64 data URL (or raw base64) to uploads, return filename
 async function saveImage(dataUrl, fallbackExt = '.jpg') {
   if (!dataUrl || typeof dataUrl !== 'string') return null;
@@ -175,6 +230,18 @@ async function notifyRoles(roles, o = {}, exceptId) {
     for (const u of rows) if (u.id !== exceptId) await notify(u.id, o);
   } catch (e) {}
 }
+// Notify every active user who passes pred(u), skipping the actor. Unlike
+// notifyRoles it loads each person's rights, so a name or a photo goes only to
+// whoever may see it now; o may be a function of the recipient, to word it for her.
+async function notifyWho(pred, o, exceptId) {
+  try {
+    const rows = await db.prepare('SELECT id,role,rights FROM users WHERE active=1').all();
+    for (const u of rows) {
+      if (u.id === exceptId || !pred(u)) continue;
+      await notify(u.id, typeof o === 'function' ? o(u) : o);
+    }
+  } catch (e) {}
+}
 // Notify every active user (used for new Feed/Highlight drops), skipping the actor.
 async function notifyAll(o = {}, exceptId) {
   try {
@@ -210,16 +277,23 @@ async function markLogin(userId) {
 }
 api['POST /api/login'] = async (req, res) => {
   const b = await readBody(req);
-  const u = await db.prepare('SELECT * FROM users WHERE lower(email)=lower(?)').get((b.email || '').trim());
-  // an invited account has no password yet — point them at sign-up instead of a dead end
-  if (u && u.active && u.invited) return send(res, 401, { error: 'The studio added you. Tap "Create one" and sign up with this email to set your password.' });
-  if (!u || !u.active || !verifyPassword(b.password || '', u.password_hash)) return send(res, 401, { error: 'Invalid email or password' });
-  const token = crypto.randomBytes(24).toString('hex');
-  await db.prepare('INSERT INTO sessions (token,user_id) VALUES (?,?)').run(token, u.id);
+  const email = String(b.email || '').trim().toLowerCase();
+  const kEmail = 'login:email:' + email, kIp = 'login:ip:' + clientIp(req);
+  // 8 wrong passwords for one email, or 20 from one address, in 15 minutes
+  if (await throttled(kEmail, 8, 15) || await throttled(kIp, 20, 15)) return send(res, 429, { error: TOO_MANY });
+  const u = await db.prepare('SELECT * FROM users WHERE lower(email)=?').get(email);
+  // One answer for every failure — no account, switched off, invited and not yet
+  // claimed, or a wrong password — so the sign-in box cannot be used to find out
+  // which emails the studio has added. The invite hint is part of that one answer,
+  // and every failure counts against the throttle.
+  if (!u || !u.active || u.invited || !(await verifyPasswordAsync(b.password || '', u.password_hash))) {
+    await throttleHit(kEmail, 15); await throttleHit(kIp, 15);
+    return send(res, 401, { error: 'Wrong email or password. If the studio added you, open the invite link they sent you to choose your password.' });
+  }
+  await throttleClear(kEmail);
+  const cookie = await startSession(req, u.id);
   await markLogin(u.id);
-  send(res, 200, { ok: true, user: { id: u.id, name: u.name, role: u.role } }, {
-    'Set-Cookie': `sid=${token}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`,
-  });
+  send(res, 200, { ok: true, user: { id: u.id, name: u.name, role: u.role } }, { 'Set-Cookie': cookie });
 };
 // ================= FACE ID / FINGERPRINT SIGN-IN =================
 // The device checks the face or the finger and signs a challenge with a key it
@@ -304,16 +378,15 @@ function deviceLabel(req) {
 
 api['POST /api/passkey/login/start'] = async (req, res) => {
   const { rpId } = rpFor(req);
-  const b = await readBody(req);
-  // With an email, the device is told which keys fit. Without one it offers
-  // whatever it holds for this site, which is the tap-and-go case.
-  let allow = [];
-  if (b && b.email) {
-    const u = await db.prepare('SELECT id FROM users WHERE lower(email)=lower(?)').get(String(b.email).trim());
-    if (u) allow = (await db.prepare('SELECT cred_id FROM credentials WHERE user_id=?').all(u.id)).map((c) => ({ type: 'public-key', id: c.cred_id }));
-  }
+  // Signed-out and public, so it is limited per address like the password box.
+  const kIp = 'passkey:ip:' + clientIp(req);
+  if (await throttled(kIp, 20, 15)) return send(res, 429, { error: TOO_MANY });
+  await throttleHit(kIp, 15);
+  // The device offers whatever key it holds for this site. An email is no
+  // longer turned into that account's key list: the answer would tell anyone
+  // which emails have an account here (the finish step finds the key by its id).
   const challenge = await issueChallenge('get', null);
-  send(res, 200, { challenge, rpId, allowCredentials: allow, userVerification: 'required', timeout: 120000 });
+  send(res, 200, { challenge, rpId, allowCredentials: [], userVerification: 'required', timeout: 120000 });
 };
 
 api['POST /api/passkey/login/finish'] = async (req, res) => {
@@ -332,12 +405,9 @@ api['POST /api/passkey/login/finish'] = async (req, res) => {
     });
     await db.prepare("UPDATE credentials SET sign_count=?, last_used=datetime('now') WHERE id=?").run(out.signCount, cred.id);
   } catch (e) { return send(res, 401, { error: e.message }); }
-  const token = crypto.randomBytes(24).toString('hex');
-  await db.prepare('INSERT INTO sessions (token,user_id) VALUES (?,?)').run(token, u.id);
+  const cookie = await startSession(req, u.id);
   await markLogin(u.id);
-  send(res, 200, { ok: true, user: { id: u.id, name: u.name, role: u.role } }, {
-    'Set-Cookie': `sid=${token}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`,
-  });
+  send(res, 200, { ok: true, user: { id: u.id, name: u.name, role: u.role } }, { 'Set-Cookie': cookie });
 };
 
 // What this account has set up, and taking one away.
@@ -366,15 +436,22 @@ api['GET /api/me'] = async (req, res, user) => send(res, 200, { user });
 // -- passwordless email OTP login --
 api['POST /api/otp/request'] = async (req, res) => {
   const b = await readBody(req);
-  const email = (b.email || '').trim();
+  const email = (b.email || '').trim().toLowerCase();
   if (!email) return send(res, 400, { error: 'Email is required' });
-  const u = await db.prepare('SELECT * FROM users WHERE lower(email)=lower(?)').get(email);
-  if (!u || !u.active) return send(res, 404, { error: 'No account with this email' });
   const gUser = process.env.GMAIL_USER, gPass = process.env.GMAIL_APP_PASSWORD;
   if (!gUser || !gPass) return send(res, 503, { error: 'Email sign-in is not set up yet' });
-  const code = String(Math.floor(100000 + Math.random() * 900000));
+  // 3 codes per email and 10 per address every 15 minutes: enough to retry,
+  // not enough to flood someone's inbox.
+  const kEmail = 'otp-req:email:' + email, kIp = 'otp-req:ip:' + clientIp(req);
+  if (await throttled(kEmail, 3, 15) || await throttled(kIp, 10, 15)) return send(res, 429, { error: TOO_MANY });
+  await throttleHit(kEmail, 15); await throttleHit(kIp, 15);
+  const u = await db.prepare('SELECT * FROM users WHERE lower(email)=?').get(email);
+  // The same answer whether or not the email has an account, so this cannot be
+  // used to find out who studies or works at the studio.
+  if (!u || !u.active) return send(res, 200, { ok: true });
+  const code = String(crypto.randomInt(100000, 1000000));
   const expires = new Date(Date.now() + 10 * 60000).toISOString();
-  await db.prepare('INSERT INTO otps (email,code,expires_at) VALUES (lower(?),?,?) ON CONFLICT(email) DO UPDATE SET code=excluded.code,expires_at=excluded.expires_at').run(email, code, expires);
+  await db.prepare('INSERT INTO otps (email,code,expires_at,attempts) VALUES (?,?,?,0) ON CONFLICT(email) DO UPDATE SET code=excluded.code,expires_at=excluded.expires_at,attempts=0').run(email, code, expires);
   try {
     await sendMail({ user: gUser, pass: gPass, to: email, subject: 'Dalia Bassel — your login code', text: `Your Dalia Bassel login code is: ${code}\n\nIt expires in 10 minutes.` });
   } catch (e) { console.error('OTP email failed:', e.message); return send(res, 502, { error: 'Could not send the email — check the mail settings' }); }
@@ -383,32 +460,47 @@ api['POST /api/otp/request'] = async (req, res) => {
 api['POST /api/otp/verify'] = async (req, res) => {
   const b = await readBody(req);
   const email = (b.email || '').trim().toLowerCase();
-  const code = (b.code || '').trim();
+  const code = String(b.code || '').trim();
+  const kIp = 'otp-verify:ip:' + clientIp(req);
+  if (await throttled(kIp, 20, 15)) return send(res, 429, { error: TOO_MANY });
   const row = await db.prepare('SELECT * FROM otps WHERE email=?').get(email);
-  if (!row || row.code !== code) return send(res, 401, { error: 'Invalid code' });
+  if (!row) { await throttleHit(kIp, 15); return send(res, 401, { error: 'Invalid code' }); }
   if (new Date(row.expires_at).getTime() < Date.now()) return send(res, 401, { error: 'The code has expired' });
-  const u = await db.prepare('SELECT * FROM users WHERE lower(email)=lower(?)').get(email);
+  if (row.code !== code) {
+    await throttleHit(kIp, 15);
+    // five wrong tries and the code is gone: a new one has to be asked for
+    if ((row.attempts || 0) + 1 >= 5) {
+      await db.prepare('DELETE FROM otps WHERE email=?').run(email);
+      return send(res, 401, { error: 'Too many wrong codes. Ask for a new code.' });
+    }
+    await db.prepare('UPDATE otps SET attempts=COALESCE(attempts,0)+1 WHERE email=?').run(email);
+    return send(res, 401, { error: 'Invalid code' });
+  }
+  const u = await db.prepare('SELECT * FROM users WHERE lower(email)=?').get(email);
   if (!u || !u.active) return send(res, 401, { error: 'No account' });
   await db.prepare('DELETE FROM otps WHERE email=?').run(email);
-  const token = crypto.randomBytes(24).toString('hex');
-  await db.prepare('INSERT INTO sessions (token,user_id) VALUES (?,?)').run(token, u.id);
+  // the code reached her at that address, so the email is proven hers
+  await db.prepare('UPDATE users SET email_verified=1 WHERE id=?').run(u.id);
+  const cookie = await startSession(req, u.id);
   await markLogin(u.id);
-  send(res, 200, { ok: true, user: { id: u.id, name: u.name, role: u.role } }, {
-    'Set-Cookie': `sid=${token}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`,
-  });
+  send(res, 200, { ok: true, user: { id: u.id, name: u.name, role: u.role } }, { 'Set-Cookie': cookie });
 };
 api['POST /api/register'] = async (req, res) => {
   const b = await readBody(req);
   if (!b.name || !b.email || !b.password) return send(res, 400, { error: 'All fields are required' });
   const email = String(b.email).trim().toLowerCase();
+  if (String(b.password).length < 8) return send(res, 400, { error: 'Choose a password of at least 8 characters' });
+  const kIp = 'register:ip:' + clientIp(req);
+  if (await throttled(kIp, 10, 60)) return send(res, 429, { error: 'Too many new accounts from here. Try again in an hour.' });
+  await throttleHit(kIp, 60);
   try {
-    // The studio adds a student's or client's email in advance. Signing up with that
-    // same email claims the account, keeping the role and round already set for them.
-    const invitee = await db.prepare('SELECT * FROM users WHERE lower(email)=? AND invited=1').get(email);
+    // The studio adds a student's or client's email in advance. That account is
+    // claimed only through her personal invite link: signing up with the same
+    // email used to claim it, which let anyone who knew the email take it over.
+    const invitee = await db.prepare('SELECT id FROM users WHERE lower(email)=? AND invited=1').get(email);
     let uid;
     if (invitee) {
-      await db.prepare('UPDATE users SET password_hash=?,invited=0 WHERE id=?').run(hashPassword(b.password), invitee.id);
-      uid = invitee.id;
+      return send(res, 409, { error: 'The studio has already set up an account for this email. Open the invite link the studio sent you, or ask the studio for a new one.' });
     } else {
       const taken = await db.prepare('SELECT id FROM users WHERE lower(email)=?').get(email);
       if (taken) return send(res, 400, { error: 'Email already in use' });
@@ -417,28 +509,71 @@ api['POST /api/register'] = async (req, res) => {
         .run(b.name, email, hashPassword(b.password), 'visitor', await maybeImage(b.avatar));
       uid = r.lastInsertRowid;
     }
-    const token = crypto.randomBytes(24).toString('hex');
-    await db.prepare('INSERT INTO sessions (token,user_id) VALUES (?,?)').run(token, uid);
-    send(res, 200, { ok: true }, { 'Set-Cookie': `sid=${token}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax` });
+    send(res, 200, { ok: true }, { 'Set-Cookie': await startSession(req, uid) });
   } catch (e) { send(res, 400, { error: e.message.includes('UNIQUE') ? 'Email already in use' : e.message }); }
 };
 api['PUT /api/profile'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
   const b = await readBody(req);
   const cur = await db.prepare('SELECT * FROM users WHERE id=?').get(user.id);
+  // A new password needs the current one: a phone left unlocked for a minute
+  // must not be enough to take the account for good.
+  if (b.password) {
+    if (String(b.password).length < 8) return send(res, 400, { error: 'Choose a password of at least 8 characters' });
+    const kUser = 'pwchange:user:' + user.id;
+    if (await throttled(kUser, 5, 15)) return send(res, 429, { error: TOO_MANY });
+    if (!(await verifyPasswordAsync(b.current_password || '', cur.password_hash))) {
+      await throttleHit(kUser, 15);
+      return send(res, 400, { error: 'Your current password is not right' });
+    }
+  }
   await db.prepare('UPDATE users SET name=?,phone=? WHERE id=?').run(b.name ?? cur.name, b.phone ?? cur.phone, user.id);
-  if (b.password) await db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(hashPassword(b.password), user.id);
+  if (b.password) {
+    await db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(hashPassword(b.password), user.id);
+    await endSessions(user.id, parseCookies(req).sid); // other phones sign in again; this one stays in
+  }
   if (b.avatar !== undefined) await db.prepare('UPDATE users SET avatar=? WHERE id=?').run(await maybeImage(b.avatar), user.id);
   send(res, 200, { ok: true });
 };
 
 // -- generic guards --
-function requireAdmin(user, res) { if (!user || user.role !== 'admin') { send(res, 403, { error: 'forbidden' }); return false; } return true; }
-// admin OR manager (academy operations: students, payments, rounds, courses, dresses)
-function requireManager(user, res) { if (!user || (user.role !== 'admin' && user.role !== 'manager')) { send(res, 403, { error: 'forbidden' }); return false; } return true; }
-// admin, manager, or staff (employees — for self HR: own absences/advances)
-function requireStaffish(user, res) { if (!user || !['admin', 'manager', 'staff'].includes(user.role)) { send(res, 403, { error: 'forbidden' }); return false; } return true; }
+// Permissions are rights (access.js + need() below), never the role. What is
+// left here reads the role as a FACT about the person: only someone who works
+// at the studio has a shift, a salary, leave or absences of her own to ask
+// about. A student or a client has none, whatever rights she is given.
+const EMPLOYEE_ROLES = ['admin', 'manager', 'staff'];
+function requireEmployee(user, res) { if (!user || !EMPLOYEE_ROLES.includes(user.role)) { send(res, 403, { error: 'forbidden' }); return false; } return true; }
 function requireAuth(user, res) { if (!user) { send(res, 401, { error: 'unauthorized' }); return false; } return true; }
+// The per-app right a step inside a route needs (see rights.js). The route's
+// own gate in access.js is the minimum; this is for the stricter parts of it.
+function need(user, res, app, lv) {
+  if (!can(user, app, lv)) { send(res, user ? 403 : 401, { error: user ? 'forbidden' : 'unauthorized' }); return false; }
+  return true;
+}
+// Who may add, edit or send an invite link to an account of this role. A
+// student or a client is the academy's business; an employee is HR's; a
+// manager, an admin or a visitor's account is the studio settings' — those
+// accounts carry power, or are the public, so only the owner touches them.
+function canManageRole(user, role) {
+  if (role === 'trainee') return can(user, 'academy', 'edit');
+  // a client's account carries her name, phone and email: whoever may not see
+  // clients may not add, edit or mint her a link either
+  if (role === 'customer') return can(user, 'academy', 'edit') && seesClients(user);
+  if (role === 'staff') return can(user, 'hr', 'edit');
+  return can(user, 'settings', 'full');
+}
+// Does this account carry more power than the caller? Her role says who looks
+// after her, but the owner may have raised her rights by hand. Whoever resets
+// her password, changes her email, switches her on or off, or makes her a
+// set-password link could sign in as her, so that is only for someone holding
+// at least every right she has (or the owner, settings Full).
+function outranks(target, user) {
+  if (can(user, 'settings', 'full')) return false;
+  const t = rights.effectiveRights(target);
+  if (!t) return false;
+  return Object.entries(t.apps).some(([app, lv]) => !can(user, app, lv))
+    || (t.clients && !seesClients(user)) || (t.money && !seesMoney(user));
+}
 
 // A seamstress needs the garment — its photos, its measurements, when it is due.
 // She has no reason to know whose it is, so who the client is never leaves the
@@ -454,26 +589,35 @@ function stripClient(d) {
 
 // ================= ADMIN: USERS / STUDENTS =================
 api['GET /api/users'] = async (req, res, user, url) => {
-  if (!requireStaffish(user, res)) return; // staff may view students (money stripped below)
+  // academy View may read the people list (money stripped below); HR View
+  // without the academy sees only the team
+  if (!can(user, 'academy', 'view') && !can(user, 'hr', 'view')) return send(res, 403, { error: 'forbidden' });
   const role = url.searchParams.get('role');
   const round = url.searchParams.get('round_id');
-  let q = 'SELECT id,name,email,phone,role,round_id,group_id,job_title,base_salary,hire_date,active,governorate,country,off_days,unpaid_off_days,left_on,created_at FROM users WHERE 1=1';
+  let q = 'SELECT id,name,email,phone,role,round_id,group_id,job_title,base_salary,hire_date,active,governorate,country,off_days,unpaid_off_days,left_on,created_at,invited FROM users WHERE 1=1';
   const args = [];
   if (role) { q += ' AND role=?'; args.push(role); }
   if (round) { q += ' AND round_id=?'; args.push(round); }
-  // Clients are off the list for staff — otherwise the names and phone numbers
-  // kept out of the dress would simply be read here instead.
-  if (user.role === 'staff') q += " AND role<>'customer'";
+  if (!can(user, 'academy', 'view')) q += " AND role IN ('staff','manager','admin')";
+  // Clients are off the list for whoever may not see clients — otherwise the
+  // names and phone numbers kept out of the dress would simply be read here instead.
+  if (!seesClients(user)) q += " AND role<>'customer'";
   q += ' ORDER BY name';
   const rows = await db.prepare(q).all(...args);
-  if (user.role === 'staff') rows.forEach((r) => { delete r.base_salary; }); // no money for staff
+  // Salaries are payroll's business: anyone else sees only her own.
+  if (!can(user, 'payroll', 'view')) rows.forEach((r) => { if (r.id !== user.id) delete r.base_salary; });
   send(res, 200, rows);
 };
 api['POST /api/users'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
   const b = await readBody(req);
   if (!b.name) return send(res, 400, { error: 'Name is required' });
-  if (user.role === 'manager' && !['trainee', 'customer'].includes(b.role || 'trainee')) return send(res, 403, { error: 'managers can only add students or clients' });
+  // the right to add someone depends on what she will be (canManageRole)
+  if (!canManageRole(user, b.role || 'trainee')) return send(res, 403, { error: 'You may only add students or clients' });
+  // A salary figure is payroll's, the same rule as editing one: adding a new
+  // employee must not be a way round it. A student's or client's figure is not pay.
+  if (Number(b.base_salary || 0) !== 0 && !['trainee', 'customer'].includes(b.role || 'trainee') && !can(user, 'payroll', 'edit')) {
+    return send(res, 403, { error: 'Setting a salary needs the payroll right' });
+  }
   try {
     const invited = b.password ? 0 : 1; // no password -> they set one themselves by signing up with this email
     const r = await db.prepare(`INSERT INTO users (name,email,phone,password_hash,role,round_id,group_id,job_title,base_salary,hire_date,governorate,country,off_days,invited)
@@ -488,39 +632,88 @@ api['POST /api/users'] = async (req, res, user) => {
     }
     const roleWord = { trainee: 'student', customer: 'client', staff: 'staff member', manager: 'manager' }[b.role || 'trainee'] || 'member';
     await notifyRoles('admin', { type: 'user', title: `New ${roleWord}: ${b.name}`, body: `${user.name} added a new ${roleWord}`, link_page: b.role === 'trainee' ? 'students' : 'members', actor_name: user.name }, user.id);
-    send(res, 200, { id: uid });
+    // No password given: she sets one through her own link, which the studio
+    // sends her. Nothing else can claim the account.
+    const invite_link = invited && b.email ? `${appOrigin(req)}/?invite=${await makeInvite(uid)}` : null;
+    send(res, 200, { id: uid, invite_link });
   } catch (e) { send(res, 400, { error: e.message.includes('UNIQUE') ? 'This email is already in use' : e.message }); }
 };
 api['PUT /api/users/:id'] = async (req, res, user, url, params) => {
-  if (!requireStaffish(user, res)) return;
   const b = await readBody(req);
   const cur = await db.prepare('SELECT * FROM users WHERE id=?').get(params.id);
   if (!cur) return send(res, 404, { error: 'not found' });
-  if (user.role === 'staff') { // staff may only edit a student/client's contact info — no money, role, round, group
-    if (!['trainee', 'customer'].includes(cur.role)) return send(res, 403, { error: 'forbidden' });
+  const pupil = ['trainee', 'customer'].includes(cur.role);
+  if (!canManageRole(user, cur.role)) {
+    // academy View may only fix a student/client's contact info — no money, role, round, group
+    if (!pupil || !can(user, 'academy', 'view')) return send(res, 403, { error: 'forbidden' });
+    // a client's record is client data: not for whoever may not see clients
+    if (cur.role === 'customer' && !seesClients(user)) return send(res, 403, { error: 'forbidden' });
     await db.prepare('UPDATE users SET name=?,phone=?,governorate=?,country=? WHERE id=?').run(b.name ?? cur.name, b.phone ?? cur.phone, b.governorate ?? cur.governorate, b.country ?? cur.country, params.id);
     return send(res, 200, { ok: true });
   }
-  if (user.role === 'manager') { // managers may only touch students/clients and never escalate a role
-    if (!['trainee', 'customer'].includes(cur.role)) return send(res, 403, { error: 'forbidden' });
-    if (b.role && !['trainee', 'customer'].includes(b.role)) return send(res, 403, { error: 'cannot change role' });
+  // A new role is a new set of powers. Switching a student to a client and back
+  // is the academy's call; any other change of role is the owner's (settings Full).
+  const roleChange = b.role != null && b.role !== cur.role;
+  if (roleChange && !(pupil && ['trainee', 'customer'].includes(b.role)) && !can(user, 'settings', 'full')) {
+    return send(res, 403, { error: 'cannot change role' });
+  }
+  // On or off, read once as 1 or 0. Anything else the page might send ('' or
+  // 'false') would otherwise be stored as is and lock her out without counting
+  // as "taking her off" below.
+  const newActive = b.active === undefined || b.active === null ? (cur.active ? 1 : 0)
+    : (b.active && b.active !== '0' && b.active !== 'false' && Number(b.active) !== 0 ? 1 : 0);
+  const activeChange = newActive !== (cur.active ? 1 : 0);
+  // Taking someone off the team, or bringing her back, is the owner's call too.
+  if (activeChange && !pupil && !can(user, 'settings', 'full')) return send(res, 403, { error: 'forbidden' });
+  // A new password, a new email (a code sent there signs her in) or switching
+  // her on or off all decide who can be her, so only for someone holding at
+  // least every right she holds.
+  const newEmail = b.email != null ? String(b.email).trim().toLowerCase() : null;
+  const emailChange = newEmail != null && newEmail !== String(cur.email || '').trim().toLowerCase();
+  if ((b.password || emailChange || activeChange) && outranks(cur, user)) {
+    return send(res, 403, { error: 'This account has more rights than you. Ask the owner.' });
+  }
+  // A salary figure is payroll's, whoever else may edit the person.
+  if (b.base_salary !== undefined && Number(b.base_salary) !== Number(cur.base_salary) && !pupil && !can(user, 'payroll', 'edit')) {
+    return send(res, 403, { error: 'forbidden' });
   }
   // An empty shift box means "use the studio's hours", so '' is stored as null
   // rather than as a time of midnight.
   const shift = (v, fallback) => (v === undefined ? fallback : (String(v).trim() || null));
-  // Her last day, and taking it off again when somebody comes back. Only an
-  // admin may set one: it decides what a month owes her.
+  // Her last day, and taking it off again when somebody comes back. Only
+  // payroll Edit may set one: it decides what a month owes her.
   const leftOn = b.left_on === undefined ? cur.left_on
-    : (user.role === 'admin' ? (String(b.left_on || '').trim().slice(0, 10) || null) : cur.left_on);
+    : (can(user, 'payroll', 'edit') ? (String(b.left_on || '').trim().slice(0, 10) || null) : cur.left_on);
+  // what her hours already on dresses cost is priced at her pay as it was, not
+  // at whatever salary, shift or days off this edit brings
+  if (['base_salary', 'off_days', 'unpaid_off_days', 'shift_start', 'shift_end'].some((k) => b[k] !== undefined)) await freezeHourRates(cur.id);
   await db.prepare(`UPDATE users SET name=?,email=?,phone=?,role=?,round_id=?,group_id=?,job_title=?,base_salary=?,hire_date=?,active=?,governorate=?,country=?,off_days=?,unpaid_off_days=?,shift_start=?,shift_end=?,left_on=? WHERE id=?`).run(
     b.name ?? cur.name, b.email ?? cur.email, b.phone ?? cur.phone, b.role ?? cur.role,
     b.round_id ?? cur.round_id, b.group_id ?? cur.group_id, b.job_title ?? cur.job_title,
-    b.base_salary ?? cur.base_salary, b.hire_date ?? cur.hire_date, b.active ?? cur.active, b.governorate ?? cur.governorate, b.country ?? cur.country, b.off_days ?? cur.off_days, b.unpaid_off_days ?? cur.unpaid_off_days,
+    b.base_salary ?? cur.base_salary, b.hire_date ?? cur.hire_date, newActive, b.governorate ?? cur.governorate, b.country ?? cur.country, b.off_days ?? cur.off_days, b.unpaid_off_days ?? cur.unpaid_off_days,
     shift(b.shift_start, cur.shift_start), shift(b.shift_end, cur.shift_end), leftOn, params.id);
-  if (b.password) await db.prepare('UPDATE users SET password_hash=?,invited=0 WHERE id=?').run(hashPassword(b.password), params.id);
-  // giving a login email to someone who had none makes the account claimable on sign-up.
-  // An account that already had an email keeps its password — editing it must not lock anyone out.
+  // Extras given to her in her old role must not follow her into the new one:
+  // she starts again from the new role's preset.
+  if (roleChange) await db.prepare('UPDATE users SET rights=NULL WHERE id=?').run(params.id);
+  // ...and the rights history says so, or its last entry would still read as
+  // what she has now
+  if (roleChange && cur.rights) await db.prepare('INSERT INTO rights_log (user_id,changed_by,old_rights,new_rights) VALUES (?,?,?,NULL)').run(cur.id, user.id, cur.rights);
+  // A link already sent was made for her old role, or for the old address: it
+  // must not open the account as it is now. Whoever may manage her now makes a
+  // fresh one (POST /api/users/:id/invite-link). A new address is also not yet
+  // proven to be hers.
+  if (roleChange || emailChange) await db.prepare('UPDATE users SET invite_token=NULL,invite_expires=NULL WHERE id=?').run(params.id);
+  if (emailChange) await db.prepare('UPDATE users SET email_verified=0 WHERE id=?').run(params.id);
+  if (b.password) {
+    await db.prepare('UPDATE users SET password_hash=?,invited=0,invite_token=NULL,invite_expires=NULL WHERE id=?').run(hashPassword(b.password), params.id);
+    await endSessions(params.id); // a reset password signs her out everywhere
+  }
+  // giving a login email to someone who had none makes the account claimable
+  // through an invite link the studio sends. An account that already had an
+  // email keeps its password — editing it must not lock anyone out.
   else if (!cur.email && b.email) await db.prepare('UPDATE users SET invited=1 WHERE id=?').run(params.id);
+  // taken off the team: out of every device now, not in 30 days
+  if (cur.active && !newActive) await endSessions(params.id);
   if (b.total_fee != null) {
     const en = await db.prepare('SELECT id FROM enrollments WHERE user_id=?').get(params.id);
     if (en) await db.prepare('UPDATE enrollments SET total_fee=?,round_id=? WHERE id=?').run(b.total_fee, b.round_id ?? cur.round_id, en.id);
@@ -529,12 +722,16 @@ api['PUT /api/users/:id'] = async (req, res, user, url, params) => {
   send(res, 200, { ok: true });
 };
 api['DELETE /api/users/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'full')) return; // deleting a person and all her records is the owner's call
   const id = Number(params.id);
   const target = await db.prepare('SELECT id, role FROM users WHERE id=?').get(id);
   if (!target || target.role === 'admin') return send(res, 200, { ok: true }); // never delete the admin
+  // Her hours on dresses stay (they are part of what those dresses cost, like
+  // the wages already in the books), priced at the rate stored with each row:
+  // any row still without one is priced now, before her salary disappears.
+  await freezeHourRates(id);
   // clean cascade: remove every record that belongs to this user
-  const tables = ['sessions', 'enrollments', 'payments', 'reminders', 'submissions', 'quiz_attempts', 'attendance', 'attendance_requests', 'salaries', 'leaves', 'absences', 'advances', 'salary_adjustments', 'salary_payments', 'notifications'];
+  const tables =['sessions', 'enrollments', 'payments', 'reminders', 'submissions', 'quiz_attempts', 'attendance', 'attendance_requests', 'salaries', 'leaves', 'absences', 'advances', 'salary_adjustments', 'salary_payments', 'notifications'];
   for (const t of tables) { try { await db.prepare(`DELETE FROM ${t} WHERE user_id=?`).run(id); } catch (e) { /* table/column may not exist */ } }
   await db.prepare('DELETE FROM users WHERE id=? AND role!=?').run(id, 'admin');
   send(res, 200, { ok: true });
@@ -542,7 +739,7 @@ api['DELETE /api/users/:id'] = async (req, res, user, url, params) => {
 
 // Full financial sheet for all trainees (paid / remaining / totals)
 api['GET /api/finance/sheet'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return; // course money: those who take the fees, not academy View
   const rows = await db.prepare(`
     SELECT u.id,u.name,u.phone,u.round_id,u.group_id,
       COALESCE(e.total_fee,0) AS total_fee,
@@ -573,7 +770,9 @@ async function accountOf(userId) {
 api['GET /api/payments'] = async (req, res, user, url) => {
   if (!requireAuth(user, res)) return;
   const uid = url.searchParams.get('user_id');
-  if (user.role !== 'admin' && user.role !== 'manager') {
+  // Everybody sees her own payments; every student's needs academy Edit — the
+  // people who record them. academy View (staff) sees students, not their money.
+  if (!can(user, 'academy', 'edit')) {
     return send(res, 200, await db.prepare('SELECT * FROM payments WHERE user_id=? ORDER BY paid_at DESC').all(user.id));
   }
   const q = uid ? 'SELECT * FROM payments WHERE user_id=? ORDER BY paid_at DESC' : 'SELECT p.*,u.name user_name FROM payments p JOIN users u ON u.id=p.user_id ORDER BY paid_at DESC';
@@ -583,7 +782,7 @@ api['GET /api/payments'] = async (req, res, user, url) => {
    method the app does not know cannot be written into the books. */
 const PAY_METHODS = ['transfer', 'instapay', 'western', 'cash', 'other'];
 api['POST /api/payments'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   const b = await readBody(req);
   if (!b.user_id) return send(res, 400, { error: 'Select a student' });
   const amount = Number(b.amount) || 0;
@@ -612,7 +811,7 @@ api['POST /api/payments'] = async (req, res, user) => {
   send(res, 200, { id: r.lastInsertRowid });
 };
 api['PUT /api/payments/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   const cur = await db.prepare('SELECT * FROM payments WHERE id=?').get(params.id);
   if (!cur) return send(res, 404, { error: 'That payment no longer exists' });
   const b = await readBody(req);
@@ -647,7 +846,7 @@ api['PUT /api/payments/:id'] = async (req, res, user, url, params) => {
   send(res, 200, { ok: true });
 };
 api['DELETE /api/payments/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   await db.prepare('DELETE FROM payments WHERE id=?').run(params.id);
   send(res, 200, { ok: true });
 };
@@ -655,7 +854,8 @@ api['DELETE /api/payments/:id'] = async (req, res, user, url, params) => {
 // ================= REMINDERS (payment due dates) =================
 api['GET /api/reminders'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
-  if (user.role === 'admin') {
+  // Whoever writes the due dates (academy Edit) sees them all; anyone else her own.
+  if (can(user, 'academy', 'edit')) {
     // the round each one belongs to, so the money coming in can be read as the
     // online course's or the studio's own
     return send(res, 200, await db.prepare(`SELECT r.*,u.name user_name,u.round_id,
@@ -670,7 +870,7 @@ api['GET /api/reminders'] = async (req, res, user) => {
    than in somebody's head — so each instalment becomes a line of its own, to
    the piastre, with whatever does not divide riding on the last one. */
 api['POST /api/reminders/plan'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   const b = await readBody(req);
   const uid = Number(b.user_id);
   if (!uid) return send(res, 400, { error: 'Select a student' });
@@ -703,32 +903,33 @@ api['POST /api/reminders/plan'] = async (req, res, user) => {
   send(res, 200, { made });
 };
 api['POST /api/reminders'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   const b = await readBody(req);
   const r = await db.prepare('INSERT INTO reminders (user_id,due_date,amount,note) VALUES (?,?,?,?)').run(b.user_id, b.due_date, b.amount || 0, b.note || null);
   send(res, 200, { id: r.lastInsertRowid });
 };
 api['PUT /api/reminders/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   const b = await readBody(req);
   await db.prepare('UPDATE reminders SET done=? WHERE id=?').run(b.done ? 1 : 0, params.id);
   send(res, 200, { ok: true });
 };
 api['DELETE /api/reminders/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   await db.prepare('DELETE FROM reminders WHERE id=?').run(params.id);
   send(res, 200, { ok: true });
 };
 
 // ================= ROUNDS & GROUPS =================
 for (const [name, table] of [['rounds', 'rounds'], ['groups', 'groups']]) {
+  // the gate (access.js) lets in academy View and students with classroom Own
   api[`GET /api/${name}`] = async (req, res, user) => {
     if (!requireAuth(user, res)) return;
     send(res, 200, await db.prepare(`SELECT * FROM ${table} ORDER BY id DESC`).all());
   };
 }
 api['POST /api/rounds'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   const b = await readBody(req);
   const kind = b.kind === 'online' ? 'online' : 'onsite';
   const r = await db.prepare('INSERT INTO rounds (number,name,description,start_date,active,kind) VALUES (?,?,?,?,?,?)').run(b.number || null, b.name, b.description || null, b.start_date || null, b.active ?? 1, kind);
@@ -736,31 +937,35 @@ api['POST /api/rounds'] = async (req, res, user) => {
   send(res, 200, { id: r.lastInsertRowid });
 };
 api['PUT /api/rounds/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   const b = await readBody(req); const c = await db.prepare('SELECT * FROM rounds WHERE id=?').get(params.id);
   if (!c) return send(res, 404, {});
   await db.prepare('UPDATE rounds SET number=?,name=?,description=?,start_date=?,active=?,kind=? WHERE id=?').run(b.number ?? c.number, b.name ?? c.name, b.description ?? c.description, b.start_date ?? c.start_date, b.active ?? c.active, b.kind ?? c.kind, params.id);
   send(res, 200, { ok: true });
 };
-api['DELETE /api/rounds/:id'] = async (req, res, user, url, params) => { if (!requireManager(user, res)) return; await db.prepare('DELETE FROM rounds WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/rounds/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'academy', 'edit')) return; await db.prepare('DELETE FROM rounds WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 api['POST /api/groups'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'academy', 'edit')) return;
   const b = await readBody(req);
   const r = await db.prepare('INSERT INTO groups (round_id,name,day,time_slot,capacity) VALUES (?,?,?,?,?)').run(b.round_id || null, b.name, b.day || null, b.time_slot || null, b.capacity || 0);
   send(res, 200, { id: r.lastInsertRowid });
 };
-api['DELETE /api/groups/:id'] = async (req, res, user, url, params) => { if (!requireManager(user, res)) return; await db.prepare('DELETE FROM groups WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/groups/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'academy', 'edit')) return; await db.prepare('DELETE FROM groups WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 
 // ================= VIDEOS =================
+// Whoever teaches or runs the academy (classroom or academy View) sees every
+// video — the round page lists them; a student only what is meant for her.
+function seesWholeClass(user) { return can(user, 'classroom', 'view') || can(user, 'academy', 'view'); }
 api['GET /api/videos'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
   const withNames = 'SELECT v.*, (SELECT name FROM rounds WHERE id=v.round_id) round_name, (SELECT name FROM groups WHERE id=v.group_id) group_name FROM videos v';
-  if (['admin', 'manager', 'staff'].includes(user.role)) return send(res, 200, await db.prepare(withNames + ' ORDER BY v.id DESC').all());
+  if (seesWholeClass(user)) return send(res, 200, await db.prepare(withNames + ' ORDER BY v.id DESC').all());
   // students: their round's content, and only their group (or round-wide items with no group)
   send(res, 200, await db.prepare(withNames + ' WHERE (v.round_id IS NULL OR v.round_id=?) AND (v.group_id IS NULL OR v.group_id=?) ORDER BY v.id DESC').all(user.round_id || -1, user.group_id || -1));
 };
 api['POST /api/videos'] = async (req, res, user) => {
-  if (!requireStaffish(user, res)) return; // staff can upload course videos/photos too
+  // staff (classroom View) have always uploaded course videos/photos, so View is enough here
+  if (!need(user, res, 'classroom', 'view')) return;
   const b = await readBody(req);
   const file = b.file && b.file.startsWith('data:') ? await saveImage(b.file, '.mp4') : null;
   const kind = b.kind === 'onsite' ? 'onsite' : 'online';
@@ -768,12 +973,13 @@ api['POST /api/videos'] = async (req, res, user) => {
   await notifyRoles('admin', { type: 'course', title: `New lesson / video: ${b.title || ''}`, body: `${user.name} added new course content`, link_page: 'courses', actor_name: user.name }, user.id);
   send(res, 200, { id: r.lastInsertRowid });
 };
-api['DELETE /api/videos/:id'] = async (req, res, user, url, params) => { if (!requireStaffish(user, res)) return; await db.prepare('DELETE FROM videos WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/videos/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'classroom', 'view')) return; await db.prepare('DELETE FROM videos WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 
 // ================= HOMEWORK + SUBMISSIONS =================
 api['GET /api/homeworks'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
-  const studio = ['admin', 'manager', 'staff'].includes(user.role);
+  // classroom View sees every task with its hand-in count; anyone else only hers
+  const studio = can(user, 'classroom', 'view');
   const list = studio
     ? await db.prepare('SELECT * FROM homeworks ORDER BY id DESC').all()
     // mirrors taskAudience: a task aimed at a group reaches that group, whatever
@@ -789,7 +995,7 @@ api['GET /api/homeworks'] = async (req, res, user) => {
       h.submitted_count = (await db.prepare('SELECT COUNT(*) c FROM submissions WHERE homework_id=?').get(h.id)).c;
     }
   }
-  if (user.role !== 'admin') {
+  if (!can(user, 'classroom', 'full')) {
     for (const h of list) {
       h.my_submission = await db.prepare('SELECT * FROM submissions WHERE homework_id=? AND user_id=?').get(h.id, user.id) || null;
       if (h.my_submission) h.my_submission.images = await subImages(h.my_submission.id);
@@ -809,7 +1015,7 @@ async function subImages(submissionId) {
   return await db.prepare('SELECT id,image FROM submission_images WHERE submission_id=? ORDER BY position,id').all(submissionId);
 }
 api['POST /api/homeworks'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'classroom', 'edit')) return; // setting tasks is classroom Edit (managers too, on purpose)
   const b = await readBody(req);
   const mode = b.mode === 'online' ? 'online' : 'onsite';
   const r = await db.prepare('INSERT INTO homeworks (round_id,group_id,mode,title,measurements,instructions,due_date) VALUES (?,?,?,?,?,?,?)')
@@ -822,9 +1028,10 @@ api['POST /api/homeworks'] = async (req, res, user) => {
   });}
   send(res, 200, { id: hid });
 };
-api['DELETE /api/homeworks/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM homeworks WHERE id=?').run(params.id); await db.prepare('DELETE FROM submissions WHERE homework_id=?').run(params.id); send(res, 200, { ok: true }); };
+// Full: it takes every student's handed-in work with it
+api['DELETE /api/homeworks/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'classroom', 'full')) return; await db.prepare('DELETE FROM homeworks WHERE id=?').run(params.id); await db.prepare('DELETE FROM submissions WHERE homework_id=?').run(params.id); send(res, 200, { ok: true }); };
 api['GET /api/homeworks/:id/submissions'] = async (req, res, user, url, params) => {
-  if (!requireStaffish(user, res)) return; // managers and staff follow the class too
+  if (!need(user, res, 'classroom', 'view')) return; // managers and staff follow the class too
   const hw = await db.prepare('SELECT * FROM homeworks WHERE id=?').get(params.id);
   if (!hw) return send(res, 404, { error: 'Task not found' });
   const submitted = await db.prepare(`SELECT s.*, u.name user_name, u.group_id,
@@ -858,11 +1065,17 @@ api['POST /api/homeworks/:id/submit'] = async (req, res, user, url, params) => {
   await db.prepare('UPDATE submissions SET image=? WHERE id=?').run(cover ? cover.image : null, sid);
 
   const count = (await db.prepare('SELECT COUNT(*) c FROM submission_images WHERE submission_id=?').get(sid)).c;
-  await notifyRoles(['admin', 'manager', 'staff'], {
-    type: 'submission',
-    title: `${user.name} ${first ? 'handed in' : 'updated'}: ${hw.title}`,
-    body: `${count} photo${count === 1 ? '' : 's'}`,
-    link_page: 'homework', link_id: hw.id, image: cover ? cover.image : null, actor_name: user.name,
+  // The studio side, as before, but only whoever still follows the classroom
+  // or the academy: her name and her work are not for someone taken off both.
+  // A student's name stays with whoever may know her (chatOwnerHidden).
+  await notifyWho((u) => EMPLOYEE_ROLES.includes(u.role) && (can(u, 'classroom', 'view') || can(u, 'academy', 'view')), (u) => {
+    const nm = chatOwnerHidden(u, 'trainee') ? 'A student' : user.name;
+    return {
+      type: 'submission',
+      title: `${nm} ${first ? 'handed in' : 'updated'}: ${hw.title}`,
+      body: `${count} photo${count === 1 ? '' : 's'}`,
+      link_page: 'homework', link_id: hw.id, image: cover ? cover.image : null, actor_name: nm,
+    };
   }, user.id);
   send(res, 200, { ok: true, submission_id: sid, count });
 };
@@ -871,14 +1084,14 @@ api['DELETE /api/submission-images/:id'] = async (req, res, user, url, params) =
   if (!requireAuth(user, res)) return;
   const row = await db.prepare('SELECT si.*, s.user_id FROM submission_images si JOIN submissions s ON s.id=si.submission_id WHERE si.id=?').get(params.id);
   if (!row) return send(res, 404, { error: 'not found' });
-  if (row.user_id !== user.id && !['admin', 'manager'].includes(user.role)) return send(res, 403, { error: 'forbidden' });
+  if (row.user_id !== user.id && !can(user, 'classroom', 'edit')) return send(res, 403, { error: 'forbidden' });
   await db.prepare('DELETE FROM submission_images WHERE id=?').run(params.id);
   const cover = await db.prepare('SELECT image FROM submission_images WHERE submission_id=? ORDER BY position,id LIMIT 1').get(row.submission_id);
   await db.prepare('UPDATE submissions SET image=? WHERE id=?').run(cover ? cover.image : null, row.submission_id);
   send(res, 200, { ok: true });
 };
 api['PUT /api/submissions/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'classroom', 'approve')) return; // grading stays above the manager's Edit
   const b = await readBody(req);
   await db.prepare('UPDATE submissions SET grade=?,feedback=? WHERE id=?').run(b.grade || null, b.feedback || null, params.id);
   send(res, 200, { ok: true });
@@ -887,17 +1100,19 @@ api['PUT /api/submissions/:id'] = async (req, res, user, url, params) => {
 // ================= QUIZZES =================
 api['GET /api/quizzes'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
-  const list = user.role === 'admin'
+  // the whole class (open and closed, every round) for classroom/academy View;
+  // a student sees the open ones of her own round
+  const list = seesWholeClass(user)
     ? await db.prepare('SELECT * FROM quizzes ORDER BY id DESC').all()
     : await db.prepare('SELECT * FROM quizzes WHERE active=1 AND (round_id IS NULL OR round_id=?) ORDER BY id DESC').all(user.round_id || -1);
   for (const q of list) {
     q.questions_count = (await db.prepare('SELECT COUNT(*) c FROM quiz_questions WHERE quiz_id=?').get(q.id)).c;
-    if (user.role !== 'admin') q.my_attempt = await db.prepare('SELECT id,score,total,submitted_at FROM quiz_attempts WHERE quiz_id=? AND user_id=? AND submitted_at IS NOT NULL').get(q.id, user.id) || null;
+    if (!can(user, 'classroom', 'full')) q.my_attempt = await db.prepare('SELECT id,score,total,submitted_at FROM quiz_attempts WHERE quiz_id=? AND user_id=? AND submitted_at IS NOT NULL').get(q.id, user.id) || null;
   }
   send(res, 200, list);
 };
 api['POST /api/quizzes'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return; // admin + manager can create quizzes
+  if (!need(user, res, 'classroom', 'edit')) return; // admin + manager can create quizzes
   const b = await readBody(req);
   const ref = b.ref_code || 'Q-' + crypto.randomBytes(3).toString('hex').toUpperCase();
   const r = await db.prepare('INSERT INTO quizzes (round_id,title,ref_code,duration_min,active) VALUES (?,?,?,?,?)').run(b.round_id || null, b.title, ref, b.duration_min || 15, b.active ?? 1);
@@ -908,26 +1123,46 @@ api['POST /api/quizzes'] = async (req, res, user) => {
   send(res, 200, { id: qid, ref_code: ref });
 };
 api['DELETE /api/quizzes/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'classroom', 'edit')) return;
   await db.prepare('DELETE FROM quizzes WHERE id=?').run(params.id);
   await db.prepare('DELETE FROM quiz_questions WHERE quiz_id=?').run(params.id);
   await db.prepare('DELETE FROM quiz_attempts WHERE quiz_id=?').run(params.id);
   send(res, 200, { ok: true });
 };
-// Get quiz with questions. For trainees, correct answers are hidden.
+// Get quiz with questions. Only those who write quizzes (classroom Edit) get
+// the correct answers.
 api['GET /api/quizzes/:id'] = async (req, res, user, url, params) => {
   if (!requireAuth(user, res)) return;
   const quiz = await db.prepare('SELECT * FROM quizzes WHERE id=?').get(params.id);
   if (!quiz) return send(res, 404, {});
+  // A student reads only what her quiz list offers her: an open quiz for her
+  // round or for all rounds. A closed or another round's quiz stays unseen,
+  // so its questions can't be passed round before it opens.
+  if (!can(user, 'classroom', 'view')) {
+    const forHer = !quiz.round_id || Number(quiz.round_id) === Number(user.round_id);
+    if (!quiz.active || !forHer) return send(res, 404, {});
+  }
   const qs = (await db.prepare('SELECT * FROM quiz_questions WHERE quiz_id=?').all(params.id)).map((q) => ({
     id: q.id, text: q.text, options: JSON.parse(q.options), points: q.points,
-    ...(user.role === 'admin' ? { correct_index: q.correct_index } : {}),
+    ...(can(user, 'classroom', 'edit') ? { correct_index: q.correct_index } : {}),
   }));
   send(res, 200, { ...quiz, questions: qs });
 };
 api['POST /api/quizzes/:id/attempt'] = async (req, res, user, url, params) => {
   if (!requireAuth(user, res)) return;
   const b = await readBody(req);
+  // One go per student, at an open quiz of her own round. Without this the
+  // score came back after every try, so the answers could be found by trial.
+  const quiz = await db.prepare('SELECT * FROM quizzes WHERE id=?').get(params.id);
+  if (!quiz) return send(res, 404, { error: 'Quiz not found' });
+  // Everyone below classroom Edit (who sees the answers anyway): View is held
+  // back from the answers, so it must not find them by trial either.
+  if (!can(user, 'classroom', 'edit')) {
+    if (!quiz.active) return send(res, 409, { error: 'This quiz is closed.' });
+    if (onlyOwn(user, 'classroom') && quiz.round_id && user.round_id && Number(quiz.round_id) !== Number(user.round_id)) return send(res, 403, { error: 'This quiz is for another round.' });
+    const done = await db.prepare('SELECT score,total FROM quiz_attempts WHERE quiz_id=? AND user_id=? AND submitted_at IS NOT NULL').get(params.id, user.id);
+    if (done) return send(res, 409, { error: `You have already sent this quiz (${done.score}/${done.total}).` });
+  }
   const qs = await db.prepare('SELECT * FROM quiz_questions WHERE quiz_id=?').all(params.id);
   let score = 0, total = 0;
   qs.forEach((q) => { total += q.points; if (Number(b.answers?.[q.id]) === q.correct_index) score += q.points; });
@@ -943,21 +1178,22 @@ api['GET /api/quizzes/:id/results'] = async (req, res, user, url, params) => {
 // ================= NOTES =================
 api['GET /api/notes'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
-  if (user.role === 'admin') return send(res, 200, await db.prepare('SELECT * FROM notes ORDER BY id DESC').all());
+  // classroom View sees every note; a student those for everyone, her round or her
+  if (can(user, 'classroom', 'view')) return send(res, 200, await db.prepare('SELECT * FROM notes ORDER BY id DESC').all());
   send(res, 200, await db.prepare(`SELECT * FROM notes WHERE scope='all' OR (scope='round' AND round_id=?) OR (scope='user' AND user_id=?) ORDER BY id DESC`).all(user.round_id || -1, user.id));
 };
 api['POST /api/notes'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'classroom', 'edit')) return; // managers write notes too, on purpose
   const b = await readBody(req);
   const r = await db.prepare('INSERT INTO notes (scope,round_id,user_id,title,body) VALUES (?,?,?,?,?)').run(b.scope || 'all', b.round_id || null, b.user_id || null, b.title, b.body || null);
   send(res, 200, { id: r.lastInsertRowid });
 };
-api['DELETE /api/notes/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM notes WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/notes/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'classroom', 'edit')) return; await db.prepare('DELETE FROM notes WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 
 // ================= ABOUT =================
 api['GET /api/about'] = async (req, res) => send(res, 200, await db.prepare('SELECT * FROM about WHERE id=1').get() || {});
 api['PUT /api/about'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'feed', 'approve')) return; // the studio's public page: above a manager's feed Edit
   const b = await readBody(req);
   const img = b.image && b.image.startsWith('data:') ? await saveImage(b.image) : b.image;
   const ex = await db.prepare('SELECT id FROM about WHERE id=1').get();
@@ -969,7 +1205,7 @@ api['PUT /api/about'] = async (req, res, user) => {
 /* Where the studio photo sits in its frame. Nothing is cut from the file itself,
    so the framing can be redone as often as she likes. */
 api['PUT /api/about/frame'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'feed', 'approve')) return;
   const b = await readBody(req);
   const num = (v, lo, hi, d) => { const n = Number(v); return isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
   const shapes = ['16/10', '3/2', '1/1', '4/5'];
@@ -983,7 +1219,7 @@ api['PUT /api/about/frame'] = async (req, res, user) => {
 };
 
 api['PUT /api/home-cover'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'feed', 'approve')) return; // the first thing everyone sees
   const b = await readBody(req);
   const img = b.image && b.image.startsWith('data:') ? await saveImage(b.image) : b.image;
   const ex = await db.prepare('SELECT id, home_image FROM about WHERE id=1').get();
@@ -1027,7 +1263,8 @@ async function setPostMedia(postId, media) {
   if (cover) await db.prepare('UPDATE dalia_posts SET image=? WHERE id=?').run(cover.file, postId);
 }
 api['POST /api/dalia'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  // publishing to everyone (and notifying them all) is Approve, above a manager's feed Edit
+  if (!need(user, res, 'feed', 'approve')) return;
   const b = await readBody(req);
   const img = await maybeImage(b.image);
   const r = await db.prepare('INSERT INTO dalia_posts (title,subtitle,body,image,table_data,template,section) VALUES (?,?,?,?,?,?,?)').run(b.title || null, b.subtitle || null, b.body || null, img, b.table_data ? JSON.stringify(b.table_data) : null, b.template || 'below', b.section || 'studio');
@@ -1036,7 +1273,7 @@ api['POST /api/dalia'] = async (req, res, user) => {
   send(res, 200, { id: r.lastInsertRowid });
 };
 api['PUT /api/dalia/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'feed', 'approve')) return;
   const b = await readBody(req); const c = await db.prepare('SELECT * FROM dalia_posts WHERE id=?').get(params.id);
   if (!c) return send(res, 404, {});
   const img = (b.image && b.image.startsWith('data:')) ? await maybeImage(b.image) : (b.image ?? c.image);
@@ -1044,10 +1281,10 @@ api['PUT /api/dalia/:id'] = async (req, res, user, url, params) => {
   await setPostMedia(params.id, b.media);
   send(res, 200, { ok: true });
 };
-api['DELETE /api/dalia/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM dalia_posts WHERE id=?').run(params.id); await db.prepare('DELETE FROM dalia_media WHERE post_id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/dalia/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'feed', 'approve')) return; await db.prepare('DELETE FROM dalia_posts WHERE id=?').run(params.id); await db.prepare('DELETE FROM dalia_media WHERE post_id=?').run(params.id); send(res, 200, { ok: true }); };
 // choose the still shown before a video plays
 api['PUT /api/dalia-media/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'feed', 'approve')) return;
   const b = await readBody(req);
   const row = await db.prepare('SELECT * FROM dalia_media WHERE id=?').get(params.id);
   if (!row) return send(res, 404, { error: 'not found' });
@@ -1056,7 +1293,7 @@ api['PUT /api/dalia-media/:id'] = async (req, res, user, url, params) => {
   send(res, 200, { ok: true, poster });
 };
 api['DELETE /api/dalia-media/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'feed', 'approve')) return;
   const row = await db.prepare('SELECT * FROM dalia_media WHERE id=?').get(params.id);
   if (!row) return send(res, 404, { error: 'not found' });
   await db.prepare('DELETE FROM dalia_media WHERE id=?').run(params.id);
@@ -1066,18 +1303,50 @@ api['DELETE /api/dalia-media/:id'] = async (req, res, user, url, params) => {
 };
 
 // ================= DRESSES =================
+// The dress book — booking a dress, changing it, its fittings and photos — is
+// the front desk's work. The workroom (staff) reads the book and writes in a
+// dress's update thread, but it never sees who the client is, so it cannot be
+// the one keeping her booking: besides Dresses Edit that also takes the clients
+// flag, even for someone raised to Edit by hand. (Today: admin and manager.)
+function needDressDesk(user, res) {
+  if (!need(user, res, 'dresses', 'edit')) return false;
+  if (!seesClients(user)) { send(res, 403, { error: 'Keeping a client\'s dress booking needs the clients right' }); return false; }
+  return true;
+}
+// How a dress is named in a notification to one person: the client's name only
+// for someone who may see clients, else its number, as the dress list shows it
+// to her. The text is stored, so it is written for whoever will read it.
+async function dressLabelFor(userId, d, suffix = '') {
+  const u = await db.prepare('SELECT id,role,rights FROM users WHERE id=?').get(userId);
+  return u && seesClients(u) ? d.customer_name + suffix : 'Dress #' + d.id;
+}
+// What only the studio writes about a dress: its own notes, who is sewing it,
+// and whether (and why) a balance was given up on. The client sees her dress,
+// her fittings, her measurements and her money — not the studio's conversation
+// about her.
+function stripStudioNotes(d) {
+  delete d.note; delete d.written_off; delete d.written_off_at; delete d.written_off_note;
+  delete d.assigned_to; delete d.assignee_name;
+  delete d.client_access;
+  return d;
+}
+
 api['GET /api/dresses'] = async (req, res, user) => {
-  if (!requireAuth(user, res)) return;
   let list;
   const base = 'SELECT d.*, u.name assignee_name FROM dresses d LEFT JOIN users u ON u.id=d.assigned_to';
-  if (['admin', 'manager', 'staff'].includes(user.role)) list = await db.prepare(base + ' ORDER BY d.id DESC').all();
+  // View and up: the whole book. Own: only the dresses made for her.
+  const studioSide = can(user, 'dresses', 'view');
+  if (studioSide) list = await db.prepare(base + ' ORDER BY d.id DESC').all();
   else list = await db.prepare(base + ' WHERE d.customer_user_id=? ORDER BY d.id DESC').all(user.id);
-  const studioSide = ['admin', 'manager', 'staff'].includes(user.role);
+  // what every dress cost, read once for the whole book (money flag only)
+  const costs = studioSide && seesMoney(user) ? await dressCostTotals() : null;
   for (const d of list) {
     // A client's phone number is the studio's to hold, not the workroom's. Taking
     // the field off the screen is not enough on its own — it has to stop being
-    // sent, or it is simply read somewhere else instead.
-    if (user.role !== 'admin' && user.role !== 'customer') delete d.phone;
+    // sent, or it is simply read somewhere else instead. She keeps her own; on
+    // the studio side it takes the clients flag and the Approve level (today:
+    // the admin only — a manager books the dress but never reads the number).
+    if (studioSide && !(seesClients(user) && can(user, 'dresses', 'approve'))) delete d.phone;
     try { d.brief = d.brief ? JSON.parse(d.brief) : null; } catch (e) { d.brief = null; }
     // does her own account exist, and has she used it?
     if (studioSide && d.customer_user_id) {
@@ -1091,45 +1360,61 @@ api['GET /api/dresses'] = async (req, res, user) => {
     d.fittings = await db.prepare('SELECT * FROM dress_fittings WHERE dress_id=? ORDER BY fitting_date').all(d.id);
     d.images = await db.prepare('SELECT * FROM dress_images WHERE dress_id=? ORDER BY position, id').all(d.id);
     d.unread = (await db.prepare("SELECT COUNT(*) c FROM notifications WHERE user_id=? AND is_read=0 AND link_page='dress' AND link_id=?").get(user.id, d.id)).c;
-    if (user.role === 'admin') {
-      d.material_cost = (await db.prepare('SELECT COALESCE(SUM(amount),0) s FROM purchase_lines WHERE dress_id=?').get(d.id)).s;
+    if (!studioSide) {
+      // clients see THEIR OWN order's price, deposits and balance (+ receipts)
+      d.paid = (await db.prepare('SELECT COALESCE(SUM(amount),0) s FROM dress_payments WHERE dress_id=?').get(d.id)).s;
+      d.remaining = Math.max(0, (d.price || 0) - d.paid);
+      d.payments = await db.prepare('SELECT amount,method,note,paid_at,kind FROM dress_payments WHERE dress_id=? ORDER BY COALESCE(paid_at,created_at) DESC, id DESC').all(d.id);
+      stripStudioNotes(d);
+    } else if (seesMoney(user)) {
+      // a dress is a project: materials, its share of other costs, and the
+      // hours spent on it (see DRESS COSTING)
+      d.material_cost = cents(costs.materials[d.id]);
+      d.other_cost = cents(costs.other[d.id]);
+      d.labour_cost = cents(costs.labour[d.id]);
+      d.total_cost = cents(d.material_cost + d.other_cost + d.labour_cost);
       d.paid = (await db.prepare('SELECT COALESCE(SUM(amount),0) s FROM dress_payments WHERE dress_id=?').get(d.id)).s;
       // Written off: the balance is never coming, so what the dress really sold
       // for is what came in. The price she agreed stays on the record, and what
       // was given up is carried beside it rather than quietly disappearing.
       d.forgiven = d.written_off ? Math.max(0, (d.price || 0) - d.paid) : 0;
       d.sold_for = d.written_off ? d.paid : (d.price || 0);
-      d.profit = d.sold_for - d.material_cost;
+      d.profit = cents(d.sold_for - d.total_cost);
       d.remaining = d.written_off ? 0 : Math.max(0, (d.price || 0) - d.paid);
-    } else if (user.role === 'customer') {
-      // clients see THEIR OWN order's price, deposits and balance (+ receipts)
-      d.paid = (await db.prepare('SELECT COALESCE(SUM(amount),0) s FROM dress_payments WHERE dress_id=?').get(d.id)).s;
-      d.remaining = Math.max(0, (d.price || 0) - d.paid);
-      d.payments = await db.prepare('SELECT amount,method,note,paid_at,kind FROM dress_payments WHERE dress_id=? ORDER BY COALESCE(paid_at,created_at) DESC, id DESC').all(d.id);
-    } else { delete d.price; } // staff / manager: no dress money
-    if (user.role === 'staff') stripClient(d);
+    } else {
+      // no money flag (staff / manager): no dress money — and a written-off
+      // balance, its date and the reason for it are money too
+      delete d.price; delete d.written_off; delete d.written_off_at; delete d.written_off_note;
+    }
+    if (studioSide && !seesClients(user)) stripClient(d);
   }
   send(res, 200, list);
 };
 api['POST /api/dresses'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
+  if (!needDressDesk(user, res)) return;
   const b = await readBody(req);
   const cover = await maybeImage(b.cover_image);
-  const price = user.role === 'admin' ? (b.price || 0) : 0; // only admin sets price
+  // Linking her account here is fine: a new dress has no money on it yet.
+  const price = seesMoney(user) ? (b.price || 0) : 0; // only whoever sees dress money sets the price
   const r = await db.prepare('INSERT INTO dresses (customer_name,customer_user_id,phone,delivery_date,status,note,cover_image,assigned_to,price,brief) VALUES (?,?,?,?,?,?,?,?,?,?)').run(
     b.customer_name, b.customer_user_id || null, b.phone || null, b.delivery_date || null, b.status || 'open', b.note || null, cover, b.assigned_to || null, price,
     b.brief && typeof b.brief === 'object' ? JSON.stringify(b.brief) : null);
   const did = r.lastInsertRowid;
   await notifyRoles('admin', { type: 'dress', title: `New dress: ${b.customer_name}`, body: `${user.name} added a new dress booking`, link_page: 'dress', link_id: did, actor_name: user.name }, user.id);
-  if (b.assigned_to) await notify(b.assigned_to, { type: 'assign', title: `You were assigned a dress: ${b.customer_name}`, body: `${user.name} assigned you a new dress`, link_page: 'dress', link_id: did, actor_name: user.name });
+  if (b.assigned_to) await notify(b.assigned_to, { type: 'assign', title: `You were assigned a dress: ${await dressLabelFor(b.assigned_to, { id: did, customer_name: b.customer_name })}`, body: `${user.name} assigned you a new dress`, link_page: 'dress', link_id: did, actor_name: user.name });
   if (b.customer_user_id) await notify(b.customer_user_id, { type: 'dress', title: 'A new dress was registered for you 👗', body: 'You can follow the updates here', link_page: 'dress', link_id: did, actor_name: user.name });
   send(res, 200, { id: did });
 };
 api['PUT /api/dresses/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!needDressDesk(user, res)) return;
   const b = await readBody(req); const c = await db.prepare('SELECT * FROM dresses WHERE id=?').get(params.id);
   if (!c) return send(res, 404, {});
-  const price = (user.role === 'admin' && b.price != null) ? b.price : c.price; // only admin edits price
+  // Re-pointing a dress at another account hands that person its price, its
+  // payments and its thread. Booking a new dress for her (or invite-client) is
+  // Edit; moving an existing one to someone else is Approve.
+  if (b.customer_user_id != null && String(b.customer_user_id) !== String(c.customer_user_id || '')
+      && !need(user, res, 'dresses', 'approve')) return;
+  const price = (seesMoney(user) && b.price != null) ? b.price : c.price; // only whoever sees dress money edits the price
   const measImg = (b.measure_image && b.measure_image.startsWith('data:')) ? await maybeImage(b.measure_image) : (b.measure_image ?? c.measure_image);
   const meas = b.measurements != null ? (typeof b.measurements === 'string' ? b.measurements : JSON.stringify(b.measurements)) : c.measurements;
   const brief = b.brief && typeof b.brief === 'object' ? JSON.stringify(b.brief) : c.brief;
@@ -1142,18 +1427,22 @@ api['PUT /api/dresses/:id'] = async (req, res, user, url, params) => {
   const assignChanged = b.assigned_to != null && String(b.assigned_to || '') !== String(c.assigned_to || '');
   if (statusChanged) {
     const st = stLabel[b.status] || b.status;
-    if (c.assigned_to) await notify(c.assigned_to, { type: 'dress', title: `${c.customer_name}'s dress: ${st}`, body: `${user.name} changed the dress status`, link_page: 'dress', link_id: did, actor_name: user.name });
+    if (c.assigned_to) await notify(c.assigned_to, { type: 'dress', title: `${await dressLabelFor(c.assigned_to, c, "'s dress")}: ${st}`, body: `${user.name} changed the dress status`, link_page: 'dress', link_id: did, actor_name: user.name });
     if (c.customer_user_id) await notify(c.customer_user_id, { type: 'dress', title: `Your dress is now: ${st}`, body: 'Your dress status changed', link_page: 'dress', link_id: did, actor_name: user.name });
     if (user.role === 'manager') await notifyRoles('admin', { type: 'dress', title: `${user.name} changed ${c.customer_name}'s dress to ${st}`, link_page: 'dress', link_id: did, actor_name: user.name }, user.id);
   }
   if (assignChanged && b.assigned_to) {
-    await notify(b.assigned_to, { type: 'assign', title: `You were assigned a dress: ${c.customer_name}`, body: `${user.name} assigned you this dress`, link_page: 'dress', link_id: did, actor_name: user.name });
+    await notify(b.assigned_to, { type: 'assign', title: `You were assigned a dress: ${await dressLabelFor(b.assigned_to, c)}`, body: `${user.name} assigned you this dress`, link_page: 'dress', link_id: did, actor_name: user.name });
     if (user.role === 'manager') await notifyRoles('admin', { type: 'assign', title: `${user.name} assigned ${c.customer_name}'s dress to a staff member`, link_page: 'dress', link_id: did, actor_name: user.name }, user.id);
   }
   send(res, 200, { ok: true });
 };
 api['DELETE /api/dresses/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!needDressDesk(user, res)) return;
+  // Her payments go with the dress. Money records are not the desk's to erase:
+  // a dress with money on it takes Full.
+  const paid = (await db.prepare('SELECT COUNT(*) c FROM dress_payments WHERE dress_id=?').get(params.id)).c;
+  if (paid && !need(user, res, 'dresses', 'full')) return;
   await db.prepare('DELETE FROM dresses WHERE id=?').run(params.id);
   await db.prepare('DELETE FROM dress_fittings WHERE dress_id=?').run(params.id);
   await db.prepare('DELETE FROM dress_images WHERE dress_id=?').run(params.id);
@@ -1162,14 +1451,24 @@ api['DELETE /api/dresses/:id'] = async (req, res, user, url, params) => {
   // Material bought for the dress was still bought: keep the line on its invoice
   // (whose total is the sum of its lines) and just drop the dress it pointed at.
   await db.prepare('UPDATE purchase_lines SET dress_id=NULL WHERE dress_id=?').run(params.id);
+  // Stock used on it was cut and does not come back: the moves stay, and their
+  // value becomes a studio cost, "used on a removed dress" (section STOCK).
+  await db.prepare('UPDATE stock_moves SET dress_id=NULL WHERE dress_id=?').run(params.id);
+  // Its share of other costs and the hours logged on it go with it: the cost
+  // itself stays in the books as a general studio cost, and the hours were
+  // paid in the salary anyway.
+  await db.prepare('DELETE FROM expense_dresses WHERE dress_id=?').run(params.id);
+  await db.prepare('DELETE FROM dress_hours WHERE dress_id=?').run(params.id);
   send(res, 200, { ok: true });
 };
 // Wipe every dress at once — for clearing demo data off a fresh install. Admin
 // only (a manager may delete dresses one by one, not empty the book), and the
 // exact phrase has to come back in the body so a stray request cannot trigger it.
 api['DELETE /api/dresses'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'dresses', 'full')) return;
   const b = await readBody(req);
+  // Taking the dress invoices with it empties part of the purchases book too.
+  if (b.with_purchases && !need(user, res, 'purchases', 'full')) return;
   if (b.confirm !== PURGE_PHRASE) return send(res, 400, { error: `Send confirm: "${PURGE_PHRASE}" to do this.` });
   const dresses = await db.prepare('SELECT id FROM dresses').all();
   if (!dresses.length) return send(res, 200, { ok: true, dresses: 0, files: 0 });
@@ -1192,30 +1491,464 @@ api['DELETE /api/dresses'] = async (req, res, user) => {
   } else {
     await db.exec('UPDATE purchase_lines SET dress_id=NULL'); // spending stays on its invoice
   }
-  for (const t of ['dress_fittings', 'dress_images', 'dress_updates', 'dress_payments', 'dresses']) await db.exec(`DELETE FROM ${t}`);
+  await db.exec('UPDATE stock_moves SET dress_id=NULL WHERE dress_id IS NOT NULL'); // as DELETE /api/dresses/:id
+  for (const t of ['dress_fittings', 'dress_images', 'dress_updates', 'dress_payments', 'expense_dresses', 'dress_hours', 'dresses']) await db.exec(`DELETE FROM ${t}`);
 
   let removed = 0;
   for (const f of files) { if (await store.remove(f)) removed++; }
   send(res, 200, { ok: true, dresses: dresses.length, invoices, files: removed });
 };
-// materials bought for a dress — admin + manager (operational; NOT price/deposit)
+// materials bought for a dress — the purchases book, read from the dress
+// (operational; NOT price/deposit). Gate: purchases View; the dress side too.
 api['GET /api/dresses/:id/purchases'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'dresses', 'view')) return;
   send(res, 200, await db.prepare(`SELECT l.id, l.invoice_id, l.item, l.amount, pi.shop, pi.invoice_date, pi.created_at,
       (SELECT name FROM vendors WHERE id=pi.vendor_id) vendor_name
     FROM purchase_lines l JOIN purchase_invoices pi ON pi.id=l.invoice_id
     WHERE l.dress_id=? ORDER BY pi.id DESC, l.id`).all(params.id));
 };
+// ================= DRESS COSTING (a dress is a project) =================
+// What a dress really cost: the material bought for it (purchase_lines), its
+// share of the studio's other costs (expense_dresses), and the hours the team
+// spent on it (dress_hours) priced at what an hour of each person's salary is
+// worth in that month (hourlyCost, the same rate the payslip pays overtime at).
+// Each hour row keeps the rate it was priced at when it was written down
+// (dress_hours.rate, never shown to the person herself), so a raise, a new
+// shift or new days off later — or deleting the person — never rewrites what an
+// earlier dress cost. Only a row without a stored rate (none are written that
+// way any more) is priced at today's salary, and freezeHourRates fixes those
+// before anything about the person's pay changes.
+const cents = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const DAY_MAX_MIN = 16 * 60; // nobody works more than sixteen hours on one day
+const isDay = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
+async function studioSettings() {
+  const cfg = {}; (await db.prepare('SELECT key,value FROM settings').all()).forEach((r) => { cfg[r.key] = r.value; });
+  return cfg;
+}
+// Still being made: not handed over, and not given up on. Hours and costs are
+// put on these; a finished dress is history.
+const dressIsOpen = (d) => !!d && d.status !== 'delivered' && !d.written_off;
+// How a dress is named to this person: its client only for someone who may see
+// clients, otherwise its number (as the dress list shows it to her).
+const MON_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// "2026-12-07" → "7 Dec", the way the screens write a day (fmtDay)
+function dayShort(raw) {
+  const s = String(raw || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  return `${Number(s.slice(8, 10))} ${MON_SHORT[Number(s.slice(5, 7)) - 1] || ''}`.trim();
+}
+// `due: false` leaves the due date off (a stock move row already says its own day)
+function dressTag(user, d, { due = true } = {}) {
+  const name = seesClients(user) && d.customer_name ? d.customer_name : 'Dress #' + d.id;
+  return due && d.delivery_date ? `${name} · due ${dayShort(d.delivery_date)}` : name;
+}
+// Was this written down within the last week? A person may take back her own
+// hours for that long; after that they are part of a dress's cost and the
+// owner's to correct.
+function withinWeek(createdAt) {
+  const t = Date.parse(String(createdAt || '').replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(createdAt || '')) ? '' : 'Z'));
+  return Number.isFinite(t) && Date.now() - t <= 7 * 24 * 3600 * 1000;
+}
+
+// The people behind some hour rows, with what their salary says an hour is
+// worth: read once, and each (person, month) rate worked out once.
+async function currentRates(userIds) {
+  const ids = [...new Set(userIds.map(Number).filter(Boolean))];
+  const people = {};
+  if (ids.length) {
+    for (const u of await db.prepare(`SELECT id,name,base_salary,off_days,unpaid_off_days,shift_start,shift_end FROM users WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids)) people[u.id] = u;
+  }
+  const cfg = ids.length ? await studioSettings() : {};
+  const rates = {};
+  // 0 = no salary set: her time is written down as costing nothing
+  const rate = (userId, month) => {
+    const key = userId + '|' + month;
+    if (!(key in rates)) {
+      const u = people[userId];
+      const h = u && Number(u.base_salary) > 0 && /^\d{4}-\d{2}$/.test(month) ? hourlyCost(u, month, cfg) : 0;
+      rates[key] = Number.isFinite(h) && h > 0 ? h : 0;
+    }
+    return rates[key];
+  };
+  return { people, rate };
+}
+// Hour rows still without a stored rate get today's rate for their month,
+// written onto them. Run before somebody's salary, shift or days off change and
+// before she is deleted, so what is already on dresses keeps its price.
+async function freezeHourRates(userId) {
+  const open = await db.prepare('SELECT id, user_id, date FROM dress_hours WHERE user_id=? AND rate IS NULL').all(userId);
+  if (!open.length) return;
+  const { rate } = await currentRates([userId]);
+  for (const h of open) await db.prepare('UPDATE dress_hours SET rate=? WHERE id=?').run(rate(h.user_id, String(h.date).slice(0, 7)), h.id);
+}
+// Prices hour rows. Each row is { user_id, date or month, minutes } plus what
+// the stored rates already say: frozen (cost of minutes with a stored rate),
+// frozen_paid (those of them at a rate above zero) and open_minutes (minutes
+// with no stored rate, priced now at today's salary). A plain row with a
+// `stored_rate` field is turned into these. Somebody with no salary (the owner
+// herself) costs nothing: rate null, so the screen can say "no salary set"
+// instead of pretending her time was free. base_salary never leaves here.
+async function priceHours(rows) {
+  for (const r of rows) {
+    if ('stored_rate' in r) {
+      const m = Number(r.minutes) || 0, sr = r.stored_rate;
+      r.frozen = sr != null ? m / 60 * Number(sr) : 0;
+      r.frozen_paid = sr != null && Number(sr) > 0 ? m : 0;
+      r.open_minutes = sr == null ? m : 0;
+    }
+  }
+  const { people, rate } = await currentRates(rows.map((r) => r.user_id));
+  for (const r of rows) {
+    const month = String(r.month || r.date || '').slice(0, 7);
+    const open = Number(r.open_minutes) || 0;
+    const now = open ? rate(r.user_id, month) : 0;
+    r.cost = (Number(r.frozen) || 0) + open / 60 * now;
+    r.paid_minutes = (Number(r.frozen_paid) || 0) + (now > 0 ? open : 0);
+    r.rate = r.paid_minutes > 0 ? r.cost / (r.paid_minutes / 60) : null;
+    const u = people[r.user_id];
+    if (!r.name && u) r.name = u.name;
+  }
+  return rows;
+}
+// Every dress's costs at once, for the dress list and the profit page: one
+// query per kind of cost rather than three per dress.
+async function dressCostTotals() {
+  const by = (rows) => { const o = {}; for (const r of rows) o[r.dress_id] = Number(r.t) || 0; return o; };
+  const materials = by(await db.prepare('SELECT dress_id, SUM(amount) t FROM purchase_lines WHERE dress_id IS NOT NULL GROUP BY dress_id').all());
+  // plus stock USED on it (live uses, priced when taken; section STOCK)
+  for (const r of await db.prepare("SELECT dress_id, -SUM(value) t FROM stock_moves WHERE kind='use' AND undone_by_move IS NULL AND dress_id IS NOT NULL GROUP BY dress_id").all()) {
+    materials[r.dress_id] = (materials[r.dress_id] || 0) + (Number(r.t) || 0);
+  }
+  const other = by(await db.prepare('SELECT dress_id, SUM(amount) t FROM expense_dresses GROUP BY dress_id').all());
+  const hours = await priceHours(await db.prepare(`SELECT dress_id, user_id, substr(date,1,7) month, SUM(minutes) minutes,
+      SUM(CASE WHEN rate IS NOT NULL THEN minutes * rate ELSE 0 END) / 60.0 frozen,
+      SUM(CASE WHEN rate > 0 THEN minutes ELSE 0 END) frozen_paid,
+      SUM(CASE WHEN rate IS NULL THEN minutes ELSE 0 END) open_minutes
+    FROM dress_hours GROUP BY dress_id, user_id, substr(date,1,7)`).all());
+  const labour = {};
+  for (const h of hours) labour[h.dress_id] = (labour[h.dress_id] || 0) + h.cost;
+  return { materials, other, labour };
+}
+
+// One dress's costs, line by line: what the Costs tab draws. Money, so it
+// takes the money flag on top of Dresses Approve (who sees a dress's price).
+api['GET /api/dresses/:id/costs'] = async (req, res, user, url, params) => {
+  if (!need(user, res, 'dresses', 'approve')) return;
+  if (!seesMoney(user)) return send(res, 403, { error: 'A dress\'s costs are money: they need the money right' });
+  const d = await db.prepare('SELECT id, price, written_off FROM dresses WHERE id=?').get(params.id);
+  if (!d) return send(res, 404, { error: 'not found' });
+  const paid = Number((await db.prepare('SELECT COALESCE(SUM(amount),0) s FROM dress_payments WHERE dress_id=?').get(d.id)).s) || 0;
+  // as on the dress list: a written-off dress sold for what actually came in
+  const soldFor = d.written_off ? paid : (Number(d.price) || 0);
+  const materials = await db.prepare(`SELECT l.id line_id, l.invoice_id, l.item, l.amount, pi.shop,
+      (SELECT name FROM vendors WHERE id=pi.vendor_id) vendor_name,
+      COALESCE(pi.invoice_date, substr(pi.created_at,1,10)) date, pi.image
+    FROM purchase_lines l JOIN purchase_invoices pi ON pi.id=l.invoice_id
+    WHERE l.dress_id=? ORDER BY date DESC, l.id`).all(d.id);
+  for (const x of materials) x.source = 'purchase';
+  // stock taken onto the dress, each at the price stored when it was taken
+  const today = studioNow().date;
+  const fromStock = (await db.prepare(`SELECT m.*, i.name, i.variant, i.unit, u.name by_name FROM stock_moves m
+      JOIN stock_items i ON i.id=m.item_id LEFT JOIN users u ON u.id=m.created_by
+    WHERE m.dress_id=? AND m.kind='use' AND m.undone_by_move IS NULL ORDER BY m.date DESC, m.id DESC`).all(d.id)).map((m) => ({
+    source: 'stock', move_id: m.id, item_id: m.item_id, item: m.name, variant: m.variant, qty: q3(-m.qty), unit: m.unit,
+    unit_cost: m.unit_cost, amount: cents(-m.value), date: m.date, day: m.day, by_name: m.by_name || 'Removed person',
+    can_undo: !undoProblem(user, m, [], null, today),
+  }));
+  // each share with the cost it came from, and how much of that cost is
+  // already on dresses (this one included), so the screen can offer the rest
+  const other = await db.prepare(`SELECT s.id share_id, s.expense_id, e.type, e.note,
+      (SELECT name FROM vendors WHERE id=e.vendor_id) vendor_name,
+      COALESCE(e.date, substr(e.created_at,1,10)) date, s.amount, e.amount expense_amount,
+      (SELECT SUM(amount) FROM expense_dresses WHERE expense_id=e.id) expense_assigned,
+      e.image, (SELECT name FROM users WHERE id=e.paid_by) paid_by_name
+    FROM expense_dresses s JOIN expenses e ON e.id=s.expense_id
+    WHERE s.dress_id=? ORDER BY date DESC, s.id`).all(d.id);
+  const entries = await db.prepare(`SELECT h.id, h.user_id, u.name, h.date, h.minutes, h.note, h.rate
+    FROM dress_hours h LEFT JOIN users u ON u.id=h.user_id
+    WHERE h.dress_id=? ORDER BY h.date DESC, h.id DESC`).all(d.id);
+  // priced entry by entry (each at the rate stored with it), then one line per person
+  const priced = await priceHours(entries.map((e) => ({ user_id: e.user_id, date: e.date, minutes: e.minutes, name: e.name, stored_rate: e.rate })));
+  const per = {};
+  let rawLabour = 0;
+  for (const p of priced) {
+    const g = per[p.user_id] || (per[p.user_id] = { user_id: p.user_id, name: p.name, minutes: 0, cost: 0, paidMin: 0 });
+    g.minutes += Number(p.minutes) || 0; g.cost += p.cost; g.paidMin += p.paid_minutes;
+    rawLabour += p.cost;
+  }
+  // One person's hourly rate, or her cost next to her hours, gives back her
+  // salary (rate × the hours her month asks for). Those are payroll's to see;
+  // without payroll View the tab gets the hours and only the dress's total.
+  const seesPay = can(user, 'payroll', 'view');
+  const labour = Object.values(per).sort((a, b) => b.cost - a.cost || b.minutes - a.minutes).map((g) => ({
+    user_id: g.user_id, name: g.name || 'Removed person', minutes: g.minutes,
+    // over several months the rate is the average the hours were paid at
+    rate: seesPay && g.paidMin ? cents(g.cost / (g.paidMin / 60)) : null,
+    cost: seesPay ? cents(g.cost) : null,
+  }));
+  const tStock = cents(fromStock.reduce((a, x) => a + (Number(x.amount) || 0), 0));
+  const tMat = cents(materials.reduce((a, x) => a + (Number(x.amount) || 0), 0) + tStock);
+  materials.push(...fromStock);
+  const tOther = cents(other.reduce((a, x) => a + (Number(x.amount) || 0), 0));
+  // the unrounded sum, rounded once, exactly as the dress list does it, so the
+  // list and this tab never differ by a piastre
+  const tLab = cents(rawLabour);
+  // who can be picked in "＋ Log hours": everybody who works here (the tab's
+  // right — Dresses Approve — may log hours for any of them)
+  const team = await db.prepare(`SELECT id, name FROM users WHERE role IN (${EMPLOYEE_ROLES.map(() => '?').join(',')}) AND active=1 ORDER BY name`).all(...EMPLOYEE_ROLES);
+  const cost = cents(tMat + tOther + tLab);
+  const profit = cents(soldFor - cost);
+  send(res, 200, {
+    id: d.id, price: Number(d.price) || 0, paid, sold_for: soldFor, written_off: !!d.written_off,
+    materials, other, labour, team, sees_pay: seesPay,
+    labour_entries: entries.map((e) => ({ id: e.id, user_id: e.user_id, name: e.name || 'Removed person', date: e.date, minutes: e.minutes, note: e.note })),
+    totals: { materials: tMat, materials_from_stock: tStock, other: tOther, labour: tLab, cost, profit, margin: soldFor > 0 ? Math.round((profit / soldFor) * 1000) / 10 : null },
+  });
+};
+
+// ---- a cost's shares over dresses ----
+// The dress shares one cost is split into, checked: each dress real and named
+// once, each share above zero, together no more than the cost itself (what is
+// left over stays a general studio cost).
+async function cleanShares(raw, total) {
+  if (!Array.isArray(raw)) return { error: 'shares must be a list' };
+  const out = []; const seen = new Set();
+  for (const s of raw) {
+    const dressId = Number(s && s.dress_id);
+    const amount = cents(s && s.amount);
+    if (!dressId) return { error: 'Pick a dress for every share' };
+    if (seen.has(dressId)) return { error: 'Each dress only once — put its whole share on one line' };
+    if (!(amount > 0)) return { error: 'Every share needs an amount above zero' };
+    seen.add(dressId); out.push({ dress_id: dressId, amount });
+  }
+  if (out.length) {
+    const ids = out.map((s) => s.dress_id);
+    const found = await db.prepare(`SELECT id FROM dresses WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);
+    if (found.length !== ids.length) return { error: 'One of those dresses no longer exists' };
+  }
+  const sum = cents(out.reduce((a, s) => a + s.amount, 0));
+  if (sum > cents(total) + 0.001) return { error: `The dress shares come to ${money0(sum)} — more than the cost itself (${money0(cents(total))})` };
+  return { shares: out };
+}
+// What a form sent about dresses: a whole list of shares, or one dress taking
+// the whole amount. null = the form said nothing, so nothing changes.
+function sharesAsked(b, total) {
+  if (Array.isArray(b.shares)) return b.shares;
+  if (b.dress_id) return [{ dress_id: b.dress_id, amount: total }];
+  return null;
+}
+async function writeShares(tx, expenseId, shares, by) {
+  await tx.prepare('DELETE FROM expense_dresses WHERE expense_id=?').run(expenseId);
+  for (const s of shares) await tx.prepare('INSERT INTO expense_dresses (expense_id,dress_id,amount,created_by) VALUES (?,?,?,?)').run(expenseId, s.dress_id, s.amount, by);
+}
+// A wage never goes on a dress: the hours spent on a dress are already counted
+// as its labour, so it would be paid for twice. That covers a salary sent
+// through payroll and a wage typed in by hand under the Salaries heading.
+const isWage = (e) => !!(e && e.salary_payment_id) || /^salar(y|ies)$/i.test(String((e && e.type) || '').trim());
+const WAGE_ON_DRESS = 'A salary is never put on a dress — the hours spent on a dress are already counted as its labour.';
+// Is this her own cash spend, still hers to change? The rule for taking one
+// back (DELETE /api/floats/spend/:id): she paid it, she wrote it down, today.
+const ownSpendToday = (e, user) => e.paid_by === user.id && e.recorded_by === user.id
+  && String(e.created_at || '').slice(0, 10) === new Date().toISOString().slice(0, 10);
+
+/* Put a cost on one dress, split it over several, or take it off them all
+   (shares: []). The books (finance Edit) may do it to any cost; the woman who
+   spent it from her own float may do it to hers on the day she wrote it down,
+   the same window she has to take it back. A wage never goes on a dress: the
+   hours are already counted as labour, so it would be paid for twice. */
+api['PUT /api/expenses/:id/dresses'] = async (req, res, user, url, params) => {
+  if (!requireAuth(user, res)) return;
+  const e = await db.prepare('SELECT * FROM expenses WHERE id=?').get(params.id);
+  if (!e) return send(res, 404, { error: 'not found' });
+  if (isWage(e)) return send(res, 400, { error: WAGE_ON_DRESS });
+  if (!can(user, 'finance', 'edit')) {
+    if (e.paid_by !== user.id || e.recorded_by !== user.id || !can(user, 'dresses', 'view')) return send(res, 403, { error: 'forbidden' });
+    if (!ownSpendToday(e, user)) return send(res, 400, { error: 'This was written down before today — ask Dalia to change it.' });
+  }
+  const b = await readBody(req);
+  const c = await cleanShares(Array.isArray(b.shares) ? b.shares : [], e.amount);
+  if (c.error) return send(res, 400, { error: c.error });
+  await db.transaction((tx) => writeShares(tx, e.id, c.shares, user.id));
+  send(res, 200, { ok: true, shares: c.shares, assigned: cents(c.shares.reduce((a, s) => a + s.amount, 0)) });
+};
+
+/* One material line split over several dresses (or partly off them: dress_id
+   null). The line becomes several lines on the same invoice, so the invoice
+   still adds up to what was paid: the parts must come to the line's amount to
+   the piastre, and the last part takes any rounding so the sum is exact. The
+   first part keeps the line's own id. */
+api['PUT /api/purchase-lines/:id/split'] = async (req, res, user, url, params) => {
+  if (!need(user, res, 'purchases', 'edit')) return;
+  const line = await db.prepare('SELECT * FROM purchase_lines WHERE id=?').get(params.id);
+  if (!line) return send(res, 404, { error: 'not found' });
+  if (line.stock_item_id) return send(res, 400, { error: 'A stock line is used dress by dress from Stock' });
+  const total = cents(line.amount);
+  if (!(total > 0)) return send(res, 400, { error: 'This line has no amount to split' });
+  const b = await readBody(req);
+  const raw = Array.isArray(b.parts) ? b.parts : [];
+  if (!raw.length) return send(res, 400, { error: 'Say how the line is split' });
+  if (raw.length > 20) return send(res, 400, { error: 'At most 20 parts' });
+  const parts = [];
+  for (const p of raw) {
+    const dressId = p && p.dress_id ? Number(p.dress_id) : null;
+    const amount = cents(p && p.amount);
+    if (p && p.dress_id && !dressId) return send(res, 400, { error: 'Pick a dress for every part' });
+    if (!(amount > 0)) return send(res, 400, { error: 'Every part needs an amount above zero' });
+    parts.push({ dress_id: dressId, amount });
+  }
+  const sum = cents(parts.reduce((a, p) => a + p.amount, 0));
+  if (Math.abs(sum - total) >= 0.005) return send(res, 400, { error: `The parts come to ${money0(sum)} but the line is ${money0(total)} — they must match exactly` });
+  const ids = [...new Set(parts.map((p) => p.dress_id).filter(Boolean))];
+  if (ids.length) {
+    const found = await db.prepare(`SELECT id FROM dresses WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);
+    if (found.length !== ids.length) return send(res, 400, { error: 'One of those dresses no longer exists' });
+  }
+  // exact: whatever rounding there was lands on the last part. It is taken from
+  // the amount as stored, not the rounded one, so an older line with more than
+  // two decimals still leaves the invoice total exactly where it was.
+  const stored = Number(line.amount) || 0;
+  parts[parts.length - 1].amount = Math.round((stored - parts.slice(0, -1).reduce((a, p) => a + p.amount, 0)) * 1e6) / 1e6;
+  if (!(parts[parts.length - 1].amount > 0)) return send(res, 400, { error: 'Every part needs an amount above zero' });
+  const base = String(line.item || 'Material');
+  const item = parts.length > 1 && !/\(share\)$/.test(base) ? `${base} (share)` : line.item;
+  const out = await db.transaction(async (tx) => {
+    await tx.prepare('UPDATE purchase_lines SET dress_id=?, item=?, amount=? WHERE id=?').run(parts[0].dress_id, item, parts[0].amount, line.id);
+    const made = [line.id];
+    for (const p of parts.slice(1)) {
+      const r = await tx.prepare('INSERT INTO purchase_lines (invoice_id,dress_id,item,amount) VALUES (?,?,?,?)').run(line.invoice_id, p.dress_id, item, p.amount);
+      made.push(r.lastInsertRowid);
+    }
+    return made;
+  });
+  send(res, 200, { ok: true, ids: out });
+};
+
+// ---- hours spent on a dress ----
+/* Somebody logs time on a dress. Her own: anyone who works here and can see the
+   dress book, on a dress still being made, for a day in the last week (not a
+   day still to come). Somebody else's: HR Edit or Dresses Approve, on any
+   dress. One entry is at most sixteen hours, and so is one person's day. */
+api['POST /api/dress-hours'] = async (req, res, user) => {
+  if (!requireAuth(user, res)) return;
+  const b = await readBody(req);
+  const forOther = b.user_id != null && b.user_id !== '' && Number(b.user_id) !== user.id;
+  const uid = forOther ? Number(b.user_id) : user.id;
+  if (forOther) {
+    if (!can(user, 'hr', 'edit') && !can(user, 'dresses', 'approve')) return send(res, 403, { error: 'Logging somebody else\'s hours needs HR Edit or Dresses Approve' });
+    const who = await db.prepare('SELECT id, role FROM users WHERE id=?').get(uid);
+    if (!who || !EMPLOYEE_ROLES.includes(who.role)) return send(res, 400, { error: 'Hours are logged for somebody who works here' });
+  } else {
+    if (!requireEmployee(user, res)) return;
+    if (!need(user, res, 'dresses', 'view')) return;
+  }
+  // The finished-dress and last-week limits are there so staff cannot rewrite
+  // history; whoever may log anybody's hours (and correct them) is not held to
+  // them for her own either — the owner costing a delivered dress herself.
+  const boss = can(user, 'hr', 'edit') || can(user, 'dresses', 'approve');
+  const limited = !forOther && !boss;
+  const d = await db.prepare('SELECT id, status, written_off FROM dresses WHERE id=?').get(b.dress_id);
+  if (!d) return send(res, 404, { error: 'That dress no longer exists' });
+  if (limited && !dressIsOpen(d)) return send(res, 400, { error: 'That dress is finished — ask Dalia to log hours on it' });
+  const today = studioNow().date;
+  const date = b.date ? String(b.date).slice(0, 10) : today;
+  if (!isDay(date)) return send(res, 400, { error: 'Which day?' });
+  if (date > today) return send(res, 400, { error: 'Hours cannot be logged for a day that has not come yet' });
+  if (limited) {
+    const weekAgo = new Date(Date.parse(today + 'T00:00:00Z') - 7 * 864e5).toISOString().slice(0, 10);
+    if (date < weekAgo) return send(res, 400, { error: 'Only the last seven days can be logged — ask Dalia for anything older' });
+  }
+  const minutes = Math.round(Number(b.minutes));
+  if (!(minutes >= 1 && minutes <= DAY_MAX_MIN)) return send(res, 400, { error: 'Between 1 minute and 16 hours' });
+  const day = Number((await db.prepare('SELECT COALESCE(SUM(minutes),0) t FROM dress_hours WHERE user_id=? AND date=?').get(uid, date)).t) || 0;
+  if (day + minutes > DAY_MAX_MIN) return send(res, 400, { error: `That makes ${min2hm(day + minutes)} on ${date} — one day holds at most 16 hours (${min2hm(day)} already logged)` });
+  const note = b.note ? String(b.note).trim().slice(0, 300) || null : null;
+  // priced now, at what an hour of her salary is worth in that month, and kept
+  // with the row: a raise or a new shift later does not reprice this dress
+  const rate = (await currentRates([uid])).rate(uid, date.slice(0, 7));
+  const r = await db.prepare('INSERT INTO dress_hours (dress_id,user_id,date,minutes,note,created_by,rate) VALUES (?,?,?,?,?,?,?)').run(d.id, uid, date, minutes, note, user.id, rate);
+  send(res, 200, { id: r.lastInsertRowid, day_minutes: day + minutes });
+};
+/* Logged hours. Anyone who works here reads her own (mine=1, or always when
+   that is all she may read); HR View or Dresses Approve read everybody's. Hours
+   only — what they cost is on the dress's Costs tab, for the money flag. */
+api['GET /api/dress-hours'] = async (req, res, user, url) => {
+  if (!requireAuth(user, res)) return;
+  const q = url.searchParams;
+  const readsAll = can(user, 'hr', 'view') || can(user, 'dresses', 'approve');
+  const mine = q.get('mine') === '1' || !readsAll;
+  if (mine && !requireEmployee(user, res)) return;
+  const where = [], args = [];
+  if (mine) { where.push('h.user_id=?'); args.push(user.id); }
+  else if (q.get('user_id')) { where.push('h.user_id=?'); args.push(Number(q.get('user_id'))); }
+  if (q.get('dress_id')) { where.push('h.dress_id=?'); args.push(Number(q.get('dress_id'))); }
+  if (isDay(q.get('date'))) { where.push('h.date=?'); args.push(q.get('date')); }
+  if (isDay(q.get('from'))) { where.push('h.date>=?'); args.push(q.get('from')); }
+  if (isDay(q.get('to'))) { where.push('h.date<=?'); args.push(q.get('to')); }
+  const rows = await db.prepare(`SELECT h.id, h.dress_id, h.user_id, u.name, h.date, h.minutes, h.note, h.created_at,
+      d.customer_name, d.delivery_date
+    FROM dress_hours h LEFT JOIN users u ON u.id=h.user_id LEFT JOIN dresses d ON d.id=h.dress_id
+    ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY h.date DESC, h.id DESC LIMIT 500`).all(...args);
+  const boss = can(user, 'hr', 'edit') || can(user, 'dresses', 'approve');
+  send(res, 200, rows.map((r) => ({
+    id: r.id, dress_id: r.dress_id, dress_label: dressTag(user, { id: r.dress_id, customer_name: r.customer_name, delivery_date: r.delivery_date }),
+    user_id: r.user_id, name: r.name, date: r.date, minutes: r.minutes, note: r.note, created_at: r.created_at,
+    can_delete: boss || (r.user_id === user.id && withinWeek(r.created_at)),
+  })));
+};
+// Her own entry for a week after she wrote it; anybody's for HR Edit or Dresses Approve.
+api['DELETE /api/dress-hours/:id'] = async (req, res, user, url, params) => {
+  if (!requireAuth(user, res)) return;
+  const h = await db.prepare('SELECT * FROM dress_hours WHERE id=?').get(params.id);
+  if (!h) return send(res, 404, { error: 'not found' });
+  if (!(can(user, 'hr', 'edit') || can(user, 'dresses', 'approve'))) {
+    if (h.user_id !== user.id) return send(res, 403, { error: 'forbidden' });
+    if (!withinWeek(h.created_at)) return send(res, 400, { error: 'This was logged more than a week ago — ask Dalia to take it off.' });
+  }
+  await db.prepare('DELETE FROM dress_hours WHERE id=?').run(h.id);
+  send(res, 200, { ok: true });
+};
+/* The picker behind "Log my hours" and "For which dress?": the dresses still
+   being made, hers first, then the soonest due. Named by number unless she
+   may see clients. For somebody who works here it also says how long she has
+   been in today and how much of that is already logged, so check-out can
+   offer the rest. */
+api['GET /api/my-dresses-to-log'] = async (req, res, user, url) => {
+  if (!requireAuth(user, res)) return;
+  // ?delivered=1 (Use from stock): delivered dresses too, after the open ones —
+  // a dress that comes back for a late alteration may take stock (decision c).
+  // A written-off dress is closed either way.
+  const withDelivered = !!(url && url.searchParams && url.searchParams.get('delivered') === '1');
+  const rows = await db.prepare(`SELECT id, customer_name, delivery_date, status, assigned_to, cover_image FROM dresses
+    WHERE ${withDelivered ? '1=1' : "COALESCE(status,'open') <> 'delivered'"} AND COALESCE(written_off,0) = 0
+    ORDER BY (COALESCE(status,'open') = 'delivered'), (assigned_to = ?) DESC, delivery_date IS NULL, delivery_date, id DESC`).all(user.id);
+  const dresses = rows.map((d) => {
+    const delivered = d.status === 'delivered';
+    return {
+      id: d.id, label: delivered ? `${dressTag(user, d, { due: false })} · delivered` : dressTag(user, d), delivery_date: d.delivery_date, status: d.status || 'open',
+      mine: d.assigned_to === user.id, cover_image: d.cover_image, delivered,
+    };
+  });
+  let today = null;
+  if (EMPLOYEE_ROLES.includes(user.role)) {
+    const { date, time } = studioNow();
+    const a = await db.prepare('SELECT check_in, check_out FROM attendance WHERE user_id=? AND date=?').get(user.id, date);
+    const worked = a && a.check_in ? Math.max(0, hm2min(a.check_out || time) - hm2min(a.check_in)) : 0;
+    const logged = Number((await db.prepare('SELECT COALESCE(SUM(minutes),0) t FROM dress_hours WHERE user_id=? AND date=?').get(user.id, date)).t) || 0;
+    today = { date, check_in: (a && a.check_in) || null, check_out: (a && a.check_out) || null, worked_minutes: worked, logged_minutes: logged, left_minutes: Math.max(0, worked - logged) };
+  }
+  send(res, 200, { dresses, today });
+};
+
 // ---- dress payments (client deposits/installments) — admin only (price is admin-only) ----
 api['GET /api/dresses/:id/payments'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'dresses', 'approve')) return;
   send(res, 200, await db.prepare('SELECT * FROM dress_payments WHERE dress_id=? ORDER BY COALESCE(paid_at,created_at) DESC, id DESC').all(params.id));
 };
 /* The balance on a dress that is never coming. Not a deletion: the dress keeps
    the price she agreed and gains the date it was given up on, so it can be put
    back if the money does arrive after all. */
 api['PUT /api/dresses/:id/write-off'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'dresses', 'approve')) return;
   const b = await readBody(req);
   const d = await db.prepare('SELECT id FROM dresses WHERE id=?').get(params.id);
   if (!d) return send(res, 404, { error: 'not found' });
@@ -1228,7 +1961,7 @@ api['PUT /api/dresses/:id/write-off'] = async (req, res, user, url, params) => {
   send(res, 200, { ok: true });
 };
 api['POST /api/dresses/:id/payments'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'dresses', 'approve')) return;
   const b = await readBody(req);
   if (!b.amount) return send(res, 400, { error: 'Amount is required' });
   const img = await maybeImage(b.image);
@@ -1250,16 +1983,16 @@ api['POST /api/dresses/:id/payments'] = async (req, res, user, url, params) => {
     written_off: !!(d && d.written_off),
     still_owed: d ? Math.max(0, (d.price || 0) - (d.paid || 0)) : 0 });
 };
-api['DELETE /api/dress-payments/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM dress_payments WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/dress-payments/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'dresses', 'approve')) return; await db.prepare('DELETE FROM dress_payments WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 api['POST /api/dresses/:id/fittings'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!needDressDesk(user, res)) return;
   const b = await readBody(req);
   const r = await db.prepare('INSERT INTO dress_fittings (dress_id,fitting_date,note,done) VALUES (?,?,?,?)').run(params.id, b.fitting_date, b.note || null, b.done ? 1 : 0);
   send(res, 200, { id: r.lastInsertRowid });
 };
-api['DELETE /api/fittings/:id'] = async (req, res, user, url, params) => { if (!requireManager(user, res)) return; await db.prepare('DELETE FROM dress_fittings WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/fittings/:id'] = async (req, res, user, url, params) => { if (!needDressDesk(user, res)) return; await db.prepare('DELETE FROM dress_fittings WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 api['POST /api/dresses/:id/images'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!needDressDesk(user, res)) return;
   const b = await readBody(req);
   const img = await maybeImage(b.image);
   // A row is either an uploaded file or a link to a video somewhere else.
@@ -1277,7 +2010,7 @@ api['POST /api/dresses/:id/images'] = async (req, res, user, url, params) => {
 };
 // reorder photos; first in the order becomes the cover shown outside
 api['PUT /api/dresses/:id/image-order'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!needDressDesk(user, res)) return;
   const b = await readBody(req);
   const order = Array.isArray(b.order) ? b.order : [];
   for (const [i, imgId] of order.entries()) await db.prepare('UPDATE dress_images SET position=? WHERE id=? AND dress_id=?').run(i, imgId, params.id);
@@ -1288,7 +2021,7 @@ api['PUT /api/dresses/:id/image-order'] = async (req, res, user, url, params) =>
   send(res, 200, { ok: true });
 };
 api['DELETE /api/dress-images/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!needDressDesk(user, res)) return;
   const img = await db.prepare('SELECT * FROM dress_images WHERE id=?').get(params.id);
   await db.prepare('DELETE FROM dress_images WHERE id=?').run(params.id);
   if (img) { // if the deleted photo was the cover, promote the next one (or clear)
@@ -1303,26 +2036,37 @@ api['DELETE /api/dress-images/:id'] = async (req, res, user, url, params) => {
 
 // ================= STAFF HR =================
 api['GET /api/attendance'] = async (req, res, user, url) => {
-  if (!requireAuth(user, res)) return;
   const uid = url.searchParams.get('user_id');
   const round = url.searchParams.get('round_id');
   // Her own days, whoever she is. A check-in screen asks for this: without it a
   // manager — or the owner, now that she clocks in too — was handed the whole
   // studio's rows and the screen read them as hers.
   if (url.searchParams.get('mine')) return send(res, 200, await db.prepare('SELECT * FROM attendance WHERE user_id=? ORDER BY date DESC').all(user.id));
-  if (['admin', 'manager', 'staff'].includes(user.role)) {
-    if (round) return send(res, 200, await db.prepare('SELECT a.*,u.name user_name FROM attendance a JOIN users u ON u.id=a.user_id WHERE u.round_id=? ORDER BY a.date DESC').all(round));
-    if (uid) return send(res, 200, await db.prepare('SELECT a.*,u.name user_name FROM attendance a JOIN users u ON u.id=a.user_id WHERE a.user_id=? ORDER BY date DESC').all(uid));
-    if (user.role === 'staff') return send(res, 200, await db.prepare('SELECT * FROM attendance WHERE user_id=? ORDER BY date DESC').all(user.id)); // staff no-param: own timeline (check-in screen)
-    return send(res, 200, await db.prepare('SELECT a.*,u.name user_name FROM attendance a JOIN users u ON u.id=a.user_id ORDER BY date DESC LIMIT 300').all());
+  // Two books share this table. The students' days (a round's register) are
+  // the academy's business; the employees' hours are HR's, and nobody else's
+  // like the attendance book below. Each right opens its own half; her own
+  // days are always hers.
+  const seesTeam = can(user, 'hr', 'view');
+  const seesStudents = can(user, 'academy', 'view');
+  if (seesTeam || seesStudents) {
+    const me = Number(user.id);
+    const which = seesTeam && seesStudents ? ''
+      : seesTeam ? ` AND (u.role<>'trainee' OR u.id=${me})`
+        : ` AND (u.role='trainee' OR u.id=${me})`;
+    if (round) return send(res, 200, await db.prepare(`SELECT a.*,u.name user_name FROM attendance a JOIN users u ON u.id=a.user_id WHERE u.round_id=?${which} ORDER BY a.date DESC`).all(round));
+    if (uid) return send(res, 200, await db.prepare(`SELECT a.*,u.name user_name FROM attendance a JOIN users u ON u.id=a.user_id WHERE a.user_id=?${which} ORDER BY date DESC`).all(uid));
+    // Nothing asked for: HR gets the latest of everybody it may see; the
+    // academy side gets her own timeline (the check-in screen), below.
+    if (seesTeam) return send(res, 200, await db.prepare(`SELECT a.*,u.name user_name FROM attendance a JOIN users u ON u.id=a.user_id WHERE 1=1${which} ORDER BY date DESC LIMIT 300`).all());
   }
   send(res, 200, await db.prepare('SELECT * FROM attendance WHERE user_id=? ORDER BY date DESC').all(user.id));
 };
 /* The attendance book: who came in and who went home, day by day, for the whole
-   studio. The owner's alone — a manager can see her own hours and a staff
-   member hers, but the comings and goings of everybody is not theirs to read. */
+   studio. HR's alone (the owner's, by preset) — a manager can see her own hours
+   and a staff member hers, but the comings and goings of everybody is not
+   theirs to read. */
 api['GET /api/attendance/log'] = async (req, res, user, url) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'hr', 'view')) return;
   const from = String(url.searchParams.get('from') || '').slice(0, 10);
   const to = String(url.searchParams.get('to') || '').slice(0, 10);
   const ymd = /^\d{4}-\d{2}-\d{2}$/;
@@ -1379,6 +2123,9 @@ api['GET /api/clock'] = async (req, res, user) => {
 
 api['POST /api/attendance/check'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
+  // Only people who keep a timesheet check in: the team and the students.
+  // A client or a visitor has no day to write down.
+  if (![...EMPLOYEE_ROLES, 'trainee'].includes(user.role)) return send(res, 403, { error: 'forbidden' });
   const b = await readBody(req);
   // geofence: if enabled, the check must happen within the studio radius
   const cfg = {}; (await db.prepare('SELECT key,value FROM settings').all()).forEach((r) => { cfg[r.key] = r.value; });
@@ -1390,6 +2137,13 @@ api['POST /api/attendance/check'] = async (req, res, user) => {
   }
   const { date: today, time: now } = studioNow();
   let rec = await db.prepare('SELECT * FROM attendance WHERE user_id=? AND date=?').get(user.id, today);
+  // The screen says which button was pressed. Without it a second tap — or a
+  // slow network retrying — turned a check-in straight into a check-out.
+  // (A screen that does not say yet still gets the old toggle.)
+  const intent = b.intent === 'in' || b.intent === 'out' ? b.intent : null;
+  if (intent === 'in' && rec && rec.check_in) return send(res, 200, { action: 'already_in', time: rec.check_in });
+  if (intent === 'out' && !rec) return send(res, 409, { error: 'You have not checked in today yet.' });
+  if (intent === 'out' && rec.check_out) return send(res, 200, { action: 'already_out', time: rec.check_out });
   // tz_ok says these times are already the studio's, so the correction that
   // puts old rows right leaves them alone.
   if (!rec) { await db.prepare('INSERT INTO attendance (user_id,date,check_in,tz_ok) VALUES (?,?,?,1)').run(user.id, today, now); return send(res, 200, { action: 'in', time: now }); }
@@ -1398,12 +2152,16 @@ api['POST /api/attendance/check'] = async (req, res, user) => {
 };
 // ---- manual attendance log requests (forgot to check in/out) ----
 api['GET /api/attendance-requests'] = async (req, res, user) => {
-  if (!requireStaffish(user, res)) return;
-  if (user.role === 'admin') return send(res, 200, await db.prepare('SELECT r.*,u.name user_name FROM attendance_requests r JOIN users u ON u.id=r.user_id ORDER BY (r.status=\'pending\') DESC, r.created_at DESC').all());
+  // HR reads everybody's, to decide them.
+  if (can(user, 'hr', 'view')) return send(res, 200, await db.prepare('SELECT r.*,u.name user_name FROM attendance_requests r JOIN users u ON u.id=r.user_id ORDER BY (r.status=\'pending\') DESC, r.created_at DESC').all());
+  // Anyone else only her own — and only an employee has a shift to ask about
+  // (being on the team is who she is, not a right, so the role says it).
+  if (!requireEmployee(user, res)) return;
   send(res, 200, await db.prepare('SELECT * FROM attendance_requests WHERE user_id=? ORDER BY created_at DESC').all(user.id));
 };
 api['POST /api/attendance-requests'] = async (req, res, user) => {
-  if (!requireStaffish(user, res)) return;
+  // Her own forgotten check-in; only an employee has a shift to put right.
+  if (!requireEmployee(user, res)) return;
   const b = await readBody(req);
   if (!b.date || !['in', 'out'].includes(b.kind)) return send(res, 400, { error: 'date and type (in/out) are required' });
   const r = await db.prepare('INSERT INTO attendance_requests (user_id,date,kind,time,reason) VALUES (?,?,?,?,?)').run(user.id, b.date, b.kind, b.time || null, b.reason || null);
@@ -1412,7 +2170,7 @@ api['POST /api/attendance-requests'] = async (req, res, user) => {
   send(res, 200, { id: r.lastInsertRowid });
 };
 api['PUT /api/attendance-requests/:id/decide'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'hr', 'approve')) return;
   const b = await readBody(req);
   const rq = await db.prepare('SELECT * FROM attendance_requests WHERE id=?').get(params.id);
   if (!rq) return send(res, 404, { error: 'not found' });
@@ -1433,14 +2191,15 @@ api['PUT /api/attendance-requests/:id/decide'] = async (req, res, user, url, par
   await notify(rq.user_id, { type: 'attendance', title: `Manual log ${st === 'approved' ? 'approved ✅' : 'rejected ❌'}`, body: `${rq.date} · ${label}${rq.time ? ' ' + rq.time : ''}`, link_page: 'home', actor_name: user.name });
   send(res, 200, { ok: true });
 };
-api['DELETE /api/attendance-requests/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM attendance_requests WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+// Removing somebody else's request outright, rather than deciding it: HR in full.
+api['DELETE /api/attendance-requests/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'hr', 'full')) return; await db.prepare('DELETE FROM attendance_requests WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 /* A day written in by hand. One row per person per day, because everything that
    reads a timesheet assumes it: a second row for the same date showed as an
    extra day worked in the book, doubled the hours, and left the salary sheet
    quietly using whichever of the two it read last. So a day already there is
    corrected rather than written again. */
 api['POST /api/attendance'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'hr', 'edit')) return;
   const b = await readBody(req);
   const uid = Number(b.user_id);
   const date = String(b.date || '').slice(0, 10);
@@ -1456,47 +2215,57 @@ api['POST /api/attendance'] = async (req, res, user) => {
   send(res, 200, { id: r.lastInsertRowid, corrected: false });
 };
 api['GET /api/salaries'] = async (req, res, user) => {
-  if (!requireAuth(user, res)) return;
-  if (user.role === 'admin') return send(res, 200, await db.prepare('SELECT s.*,u.name user_name,(s.base+s.bonus-s.deduction) net FROM salaries s JOIN users u ON u.id=s.user_id ORDER BY month DESC,u.name').all());
+  // Everybody's pay is payroll's to read; anyone else sees only her own.
+  if (can(user, 'payroll', 'view')) return send(res, 200, await db.prepare('SELECT s.*,u.name user_name,(s.base+s.bonus-s.deduction) net FROM salaries s JOIN users u ON u.id=s.user_id ORDER BY month DESC,u.name').all());
   send(res, 200, await db.prepare('SELECT *,(base+bonus-deduction) net FROM salaries WHERE user_id=? ORDER BY month DESC').all(user.id));
 };
 api['POST /api/salaries'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'payroll', 'edit')) return;
   const b = await readBody(req);
   const r = await db.prepare('INSERT INTO salaries (user_id,month,base,bonus,deduction,paid,note) VALUES (?,?,?,?,?,?,?)').run(b.user_id, b.month, b.base || 0, b.bonus || 0, b.deduction || 0, b.paid ? 1 : 0, b.note || null);
   send(res, 200, { id: r.lastInsertRowid });
 };
+// Marking a month paid is signing off on money: payroll Approve.
 api['PUT /api/salaries/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'payroll', 'approve')) return;
   const b = await readBody(req);
   await db.prepare('UPDATE salaries SET paid=? WHERE id=?').run(b.paid ? 1 : 0, params.id);
   send(res, 200, { ok: true });
 };
-api['DELETE /api/salaries/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM salaries WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/salaries/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'payroll', 'full')) return; await db.prepare('DELETE FROM salaries WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 api['GET /api/leaves'] = async (req, res, user) => {
-  if (!requireAuth(user, res)) return;
-  if (user.role === 'admin') return send(res, 200, await db.prepare('SELECT l.*,u.name user_name FROM leaves l JOIN users u ON u.id=l.user_id ORDER BY status,from_date DESC').all());
+  // Everybody's leave is HR's to read; anyone else sees only her own.
+  if (can(user, 'hr', 'view')) return send(res, 200, await db.prepare('SELECT l.*,u.name user_name FROM leaves l JOIN users u ON u.id=l.user_id ORDER BY status,from_date DESC').all());
   send(res, 200, await db.prepare('SELECT * FROM leaves WHERE user_id=? ORDER BY from_date DESC').all(user.id));
 };
 api['POST /api/leaves'] = async (req, res, user) => {
-  if (!requireAuth(user, res)) return;
+  // Whoever may approve leave writes it down for anyone, already decided.
+  // Everyone else asks for her own — and leave is for the people on the
+  // payroll (who she is, so the role says it); a student or a client has none.
+  const decides = can(user, 'hr', 'approve');
+  if (!decides && !requireEmployee(user, res)) return;
   const b = await readBody(req);
-  const uid = user.role === 'admin' ? b.user_id : user.id;
-  const r = await db.prepare('INSERT INTO leaves (user_id,from_date,to_date,type,reason,status) VALUES (?,?,?,?,?,?)').run(uid, b.from_date, b.to_date, b.type || 'annual', b.reason || null, user.role === 'admin' ? (b.status || 'approved') : 'pending');
-  if (user.role !== 'admin') await notifyRoles('admin', { type: 'leave', title: `Leave request from ${user.name}`, body: `${b.from_date} → ${b.to_date}`, link_page: 'staff', actor_name: user.name }, user.id);
+  const uid = decides ? b.user_id : user.id;
+  const isDay = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
+  if (!isDay(b.from_date) || !isDay(b.to_date)) return send(res, 400, { error: 'Choose the first and the last day' });
+  if (b.to_date < b.from_date) return send(res, 400, { error: 'The last day is before the first day' });
+  const r = await db.prepare('INSERT INTO leaves (user_id,from_date,to_date,type,reason,status) VALUES (?,?,?,?,?,?)').run(uid, b.from_date, b.to_date, b.type || 'annual', b.reason || null, decides ? (b.status || 'approved') : 'pending');
+  if (!decides) await notifyRoles('admin', { type: 'leave', title: `Leave request from ${user.name}`, body: `${b.from_date} → ${b.to_date}`, link_page: 'staff', actor_name: user.name }, user.id);
   send(res, 200, { id: r.lastInsertRowid });
 };
 /* A leave written down by mistake has to be removable, or the only way back is
-   a row nobody can reach. His alone: hers is the asking, not the deciding. */
+   a row nobody can reach. HR in full alone: hers is the asking, not the deciding. */
 api['DELETE /api/leaves/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'hr', 'full')) return;
   await db.prepare('DELETE FROM leaves WHERE id=?').run(params.id);
   send(res, 200, { ok: true });
 };
 api['PUT /api/leaves/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'hr', 'approve')) return;
   const b = await readBody(req);
+  if (!['approved', 'rejected', 'pending'].includes(b.status)) return send(res, 400, { error: 'status must be approved, rejected or pending' });
   const lv = await db.prepare('SELECT * FROM leaves WHERE id=?').get(params.id);
+  if (!lv) return send(res, 404, { error: 'not found' });
   await db.prepare('UPDATE leaves SET status=? WHERE id=?').run(b.status, params.id);
   if (lv) await notify(lv.user_id, { type: 'leave', title: `Leave request ${b.status === 'approved' ? 'approved ✅' : 'rejected ❌'}`, body: `${lv.from_date} → ${lv.to_date}`, link_page: 'myrequests', actor_name: user.name });
   send(res, 200, { ok: true });
@@ -1505,7 +2274,7 @@ api['PUT /api/leaves/:id'] = async (req, res, user, url, params) => {
 // ================= ROLE PERMISSIONS (admin-managed section visibility) =================
 // Admin reads the full matrix of hidden sections per role
 api['GET /api/permissions'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'full')) return;
   const rows = await db.prepare('SELECT role,page,visible FROM role_perms').all();
   const hidden = {}; // { role: [pages hidden] }
   rows.forEach((r) => { if (!r.visible) { (hidden[r.role] = hidden[r.role] || []).push(r.page); } });
@@ -1513,7 +2282,7 @@ api['GET /api/permissions'] = async (req, res, user) => {
 };
 // Admin flips a single (role,page) toggle
 api['PUT /api/permissions'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'full')) return;
   const b = await readBody(req);
   if (!b.role || !b.page) return send(res, 400, { error: 'role and page required' });
   if (b.role === 'admin') return send(res, 400, { error: 'admin always has full access' });
@@ -1523,29 +2292,94 @@ api['PUT /api/permissions'] = async (req, res, user) => {
   send(res, 200, { ok: true });
 };
 // Any signed-in user gets the list of sections hidden for THEIR role (admin: none)
+// The old per-role section switches are now rights (carried over once in
+// db.js). A phone still on the old app asks for this; nothing is hidden by it
+// any more — the menu follows the person's rights instead.
 api['GET /api/my-permissions'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
-  if (user.role === 'admin') return send(res, 200, { hidden: [] });
-  const rows = await db.prepare('SELECT page FROM role_perms WHERE role=? AND visible=0').all(user.role);
-  send(res, 200, { hidden: rows.map((r) => r.page) });
+  send(res, 200, { hidden: [] });
+};
+
+// ================= ACCESS RIGHTS (per person, per app) =================
+// The apps, levels and role presets, for the rights screen and the menu.
+api['GET /api/rights/meta'] = async (req, res) => send(res, 200, rights.meta());
+// One person's rights: what they have, and how that differs from their role.
+api['GET /api/users/:id/rights'] = async (req, res, user, url, params) => {
+  const u = await db.prepare('SELECT id,name,role,rights FROM users WHERE id=?').get(params.id);
+  if (!u) return send(res, 404, { error: 'not found' });
+  send(res, 200, { user_id: u.id, name: u.name, role: u.role, custom: !!u.rights, rights: rights.effectiveRights(u), preset: rights.presetFor(u.role) });
+};
+// Set one person's rights. { reset: true } goes back to the role's preset.
+// Only levels that differ from the preset are stored, so a later change to a
+// preset still reaches everyone who was never changed by hand.
+api['PUT /api/users/:id/rights'] = async (req, res, user, url, params) => {
+  const b = await readBody(req);
+  const u = await db.prepare('SELECT id,name,role,rights FROM users WHERE id=?').get(params.id);
+  if (!u) return send(res, 404, { error: 'not found' });
+  if (u.role === 'admin') return send(res, 400, { error: 'An admin always has every right.' });
+  let stored = null;
+  if (!b.reset) {
+    const want = rights.cleanRights({ apps: b.apps || {}, clients: b.clients, money: b.money }, u.role);
+    const preset = rights.presetFor(u.role);
+    const diff = { apps: {} };
+    for (const [a, lv] of Object.entries(want.apps)) if (a !== 'me' && lv !== preset.apps[a]) diff.apps[a] = lv;
+    if (want.clients !== preset.clients) diff.clients = want.clients;
+    if (want.money !== preset.money) diff.money = want.money;
+    if (Object.keys(diff.apps).length || 'clients' in diff || 'money' in diff) stored = JSON.stringify(diff);
+  }
+  if (stored === (u.rights || null)) return send(res, 200, { ok: true, changed: false });
+  // A set-password link already sent was made for her old rights: someone who
+  // could make it then may not be allowed to manage her now, so it stops working.
+  await db.prepare('UPDATE users SET rights=?,invite_token=NULL,invite_expires=NULL WHERE id=?').run(stored, u.id);
+  await db.prepare('INSERT INTO rights_log (user_id,changed_by,old_rights,new_rights) VALUES (?,?,?,?)').run(u.id, user.id, u.rights || null, stored);
+  // Rights are read on every request, so the change applies at the very next one.
+  send(res, 200, { ok: true, changed: true, rights: rights.effectiveRights({ role: u.role, rights: stored }) });
+};
+// Who changed whose rights, newest first.
+api['GET /api/rights/log'] = async (req, res, user, url) => {
+  const uid = url.searchParams.get('user_id');
+  const rows = await db.prepare(`SELECT l.*, u.name AS user_name, c.name AS changed_by_name
+    FROM rights_log l LEFT JOIN users u ON u.id=l.user_id LEFT JOIN users c ON c.id=l.changed_by
+    ${uid ? 'WHERE l.user_id=?' : ''} ORDER BY l.id DESC LIMIT 200`).all(...(uid ? [uid] : []));
+  send(res, 200, rows);
 };
 
 // ================= CONFIGURATION (settings) =================
+// What every signed-in screen reads from the settings: the studio's name and
+// currency, the shift and how lateness is measured (check-in and the salary
+// screens), and whether check-in needs the phone's location. The rest — the
+// exact geofence, pay multipliers, payment details — is the settings app's.
+const PUBLIC_SETTINGS = new Set(['academy_name', 'currency', 'work_days_per_month',
+  'check_in_time', 'check_out_time', 'late_grace_min', 'geo_enabled', 'geo_lat']);
+// Never sent to anybody: one-time markers the server leaves for itself
+// (rights_from_role_perms, salary_dups_cleared, *_2026_10, shift_end_fixed),
+// the role levels carried over from the old switches (role_rights: written
+// through PUT /api/settings it would change what a whole role may do), and
+// anything that looks like a credential.
+function internalSetting(k) {
+  return /key|token|secret|password/i.test(k) || /_\d{4}_\d{2}$/.test(k)
+    || ['rights_from_role_perms', 'role_rights', 'email_verified_backfill', 'salary_dups_cleared', 'shift_end_fixed'].includes(k);
+}
 api['GET /api/settings'] = async (req, res, user) => {
-  if (!requireAuth(user, res)) return;
+  const all = can(user, 'settings', 'view');
   const rows = await db.prepare('SELECT key,value FROM settings').all();
-  const out = {}; rows.forEach((r) => { out[r.key] = r.value; });
+  const out = {};
+  rows.forEach((r) => {
+    if (internalSetting(r.key)) return;
+    if (all || PUBLIC_SETTINGS.has(r.key)) out[r.key] = r.value;
+  });
   // The zone the timesheet is kept in, so the clock on the screen and the row it
   // writes cannot disagree — even on a phone set to somewhere else.
   out.studio_tz = STUDIO_TZ;
   send(res, 200, out);
 };
 api['PUT /api/settings'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'edit')) return;
   const b = await readBody(req);
   // one prepared statement, run per setting
   const up = db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
-  for (const [k, v] of Object.entries(b || {})) await up.run(k, v == null ? '' : String(v));
+  // The server's own markers are not the screen's to change.
+  for (const [k, v] of Object.entries(b || {})) if (!internalSetting(k)) await up.run(k, v == null ? '' : String(v));
   send(res, 200, { ok: true });
 };
 
@@ -1617,8 +2451,9 @@ function latLngIn(text) {
   return null;
 }
 
+// Part of setting the studio's pin on the Configuration screen.
 api['POST /api/geo/resolve'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'edit')) return;
   const b = await readBody(req);
   const link = String((b && b.link) || '').trim();
   let host = '';
@@ -1637,7 +2472,7 @@ api['POST /api/geo/resolve'] = async (req, res, user) => {
 };
 
 api['GET /api/storage'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'full')) return;
   const appDir = path.resolve(__dirname);
   const dataDir = path.resolve(path.dirname(DB_PATH));
   // Inside the app's own folder means it ships with the code and is replaced
@@ -1683,7 +2518,7 @@ function backupName(ext) {
 }
 // The real thing: the SQLite file, restored by putting it back in DATA_DIR.
 api['GET /api/backup'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'full')) return;
   // WAL mode keeps recent writes beside the database; fold them in so the copy
   // is not missing today's work.
   try { await db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (e) { /* nothing to fold */ }
@@ -1702,10 +2537,14 @@ api['GET /api/backup'] = async (req, res, user) => {
 // The readable one: every table as JSON, so the data can still be read by a
 // person (or another program) with no SQLite tooling at hand.
 api['GET /api/backup.json'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'full')) return;
   const tables = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
   const out = { exported_at: new Date().toISOString(), tables: {} };
+  // Sign-in material is not studio data: an open session or a login code in a
+  // file would let whoever holds the file walk straight in.
+  const SECRET = new Set(['sessions', 'otps', 'webauthn_challenges', 'auth_throttle']);
   for (const { name } of tables) {
+    if (SECRET.has(name)) continue;
     const rows = await db.prepare(`SELECT * FROM ${name}`).all();
     // Password hashes are not the studio's data to carry around in a plain file.
     if (name === 'users') rows.forEach((r) => { delete r.password_hash; delete r.invite_token; });
@@ -1721,7 +2560,7 @@ api['GET /api/backup.json'] = async (req, res, user) => {
 // the fittings and the receipts, and they live as files rather than rows — so
 // leaving a host without them means losing them. One archive, one download.
 api['GET /api/uploads.zip'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'full')) return;
   if (store.BLOB) {
     return send(res, 400, { error: 'The photos are on blob storage, each at an address of its own, so there is nothing here to pack.' });
   }
@@ -1741,14 +2580,14 @@ api['GET /api/uploads.zip'] = async (req, res, user) => {
 // out. Rows whose id is taken are skipped, so this cannot overwrite work done
 // since the backup, and running it twice changes nothing the second time.
 api['POST /api/restore'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'settings', 'full')) return;
   const b = await readBody(req);
   const payload = b && b.backup ? b.backup : b;
   if (!payload || typeof payload !== 'object' || !Object.keys(payload).length) {
     return send(res, 400, { error: 'That file does not look like a backup.' });
   }
   try {
-    const r = await restore(payload, { replace: !!b.replace });
+    const r = await restore(payload, { replace: !!b.replace, by: user.id });
     if (!r.written && !r.skipped) return send(res, 400, { error: 'Nothing in that file matches this app.' });
     // A backup taken before the clock was put right carries shifts recorded in
     // UTC. They come back unmarked, so correct them now rather than at the next
@@ -1763,41 +2602,50 @@ api['POST /api/restore'] = async (req, res, user) => {
 
 // ================= STAFF HR: ABSENCES / ADVANCES / SALARY =================
 api['GET /api/absences'] = async (req, res, user, url) => {
-  if (!requireStaffish(user, res)) return;
-  const uid = user.role === 'admin' ? url.searchParams.get('user_id') : user.id; // non-admin: own only
+  // HR reads everybody's (or one person's); anyone else only her own — and only
+  // an employee has absences (who she is, so the role says it).
+  const all = can(user, 'hr', 'view');
+  if (!all && !requireEmployee(user, res)) return;
+  const uid = all ? url.searchParams.get('user_id') : user.id;
   const q = uid ? 'SELECT a.*,u.name user_name FROM absences a JOIN users u ON u.id=a.user_id WHERE a.user_id=? ORDER BY date DESC'
     : 'SELECT a.*,u.name user_name FROM absences a JOIN users u ON u.id=a.user_id ORDER BY date DESC';
   send(res, 200, uid ? await db.prepare(q).all(uid) : await db.prepare(q).all());
 };
 api['POST /api/absences'] = async (req, res, user) => {
-  if (!requireStaffish(user, res)) return;
+  // Whoever may confirm absences writes one down for anyone, already confirmed.
+  // Everyone else reports her own, pending until it is confirmed — and only an
+  // employee has a day to miss.
+  const decides = can(user, 'hr', 'approve');
+  if (!decides && !requireEmployee(user, res)) return;
   const b = await readBody(req);
-  const uid = user.role === 'admin' ? b.user_id : user.id; // staff report their own absence (pending until admin confirms)
+  const uid = decides ? b.user_id : user.id;
   if (!uid || !b.date) return send(res, 400, { error: 'date required' });
-  const status = user.role === 'admin' ? 'confirmed' : 'pending';
+  const status = decides ? 'confirmed' : 'pending';
   const r = await db.prepare('INSERT INTO absences (user_id,date,reason,status) VALUES (?,?,?,?)').run(uid, b.date, b.reason || null, status);
-  if (user.role !== 'admin') await notifyRoles('admin', { type: 'absence', title: `${user.name} reported an absence`, body: `${b.date}${b.reason ? ' · ' + b.reason : ''}`, link_page: 'staff', actor_name: user.name }, user.id);
+  if (!decides) await notifyRoles('admin', { type: 'absence', title: `${user.name} reported an absence`, body: `${b.date}${b.reason ? ' · ' + b.reason : ''}`, link_page: 'staff', actor_name: user.name }, user.id);
   send(res, 200, { id: r.lastInsertRowid });
 };
+// Confirming is what makes the day cost her pay: HR Approve.
 api['PUT /api/absences/:id/confirm'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'hr', 'approve')) return;
   const ab = await db.prepare('SELECT * FROM absences WHERE id=?').get(params.id);
   await db.prepare("UPDATE absences SET status='confirmed' WHERE id=?").run(params.id);
   if (ab) await notify(ab.user_id, { type: 'absence', title: 'Absence confirmed', body: `${ab.date}`, link_page: 'myrequests', actor_name: user.name });
   send(res, 200, { ok: true });
 };
-api['DELETE /api/absences/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM absences WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+// Removing somebody's absence outright, rather than deciding it: HR in full.
+api['DELETE /api/absences/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'hr', 'full')) return; await db.prepare('DELETE FROM absences WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 
 // manual salary adjustments (bonus / deduction) per month
 api['GET /api/adjustments'] = async (req, res, user, url) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'payroll', 'view')) return;
   const uid = url.searchParams.get('user_id');
   const q = uid ? 'SELECT * FROM salary_adjustments WHERE user_id=? ORDER BY created_at DESC'
     : 'SELECT a.*,u.name user_name FROM salary_adjustments a JOIN users u ON u.id=a.user_id ORDER BY created_at DESC';
   send(res, 200, uid ? await db.prepare(q).all(uid) : await db.prepare(q).all());
 };
 api['POST /api/adjustments'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'payroll', 'edit')) return;
   const b = await readBody(req);
   if (!b.user_id || !b.amount) return send(res, 400, { error: 'staff and amount required' });
   const type = b.type === 'deduction' ? 'deduction' : 'bonus';
@@ -1805,7 +2653,8 @@ api['POST /api/adjustments'] = async (req, res, user) => {
   await notify(b.user_id, { type: 'salary', title: type === 'bonus' ? `Bonus ${money0(b.amount)} 🎉` : `Deduction ${money0(b.amount)}`, body: b.note || '', link_page: 'mysalary', actor_name: user.name });
   send(res, 200, { id: r.lastInsertRowid });
 };
-api['DELETE /api/adjustments/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM salary_adjustments WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+// Taking back a bonus or deduction already given: payroll in full.
+api['DELETE /api/adjustments/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'payroll', 'full')) return; await db.prepare('DELETE FROM salary_adjustments WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 
 /* YYYY-MM plus n months. Done on the numbers, because a Date would drag a
    timezone into something that is only ever a year and a month. */
@@ -1833,8 +2682,16 @@ function advanceShape(parent, kids) {
   };
 }
 api['GET /api/advances'] = async (req, res, user, url) => {
-  if (!requireStaffish(user, res)) return;
-  const uid = user.role === 'admin' ? url.searchParams.get('user_id') : user.id; // non-admin: own only
+  // Everybody's (or one person's) for payroll View, whose business advances
+  // are, and for HR Approve, who decides them. HR View alone follows attendance
+  // and leave, not what colleagues borrowed: she gets only her own.
+  const all = can(user, 'payroll', 'view') || can(user, 'hr', 'approve');
+  // Asking for a colleague's (a staff page opened with HR View) gets nothing,
+  // rather than her own advances shown under the colleague's name.
+  const asked = url.searchParams.get('user_id');
+  if (!all && asked && String(asked) !== String(user.id)) return send(res, 200, []);
+  if (!all && !requireEmployee(user, res)) return;
+  const uid = all ? asked : user.id;
   const q = uid ? 'SELECT a.*,u.name user_name FROM advances a JOIN users u ON u.id=a.user_id WHERE a.user_id=? ORDER BY a.created_at DESC, a.id DESC'
     : 'SELECT a.*,u.name user_name FROM advances a JOIN users u ON u.id=a.user_id ORDER BY a.created_at DESC, a.id DESC';
   const rows = uid ? await db.prepare(q).all(uid) : await db.prepare(q).all();
@@ -1843,18 +2700,24 @@ api['GET /api/advances'] = async (req, res, user, url) => {
   send(res, 200, rows.filter((r) => !r.parent_id).map((r) => advanceShape(r, kids[r.id] || [])));
 };
 api['POST /api/advances'] = async (req, res, user) => {
-  if (!requireStaffish(user, res)) return;
+  // Whoever may approve advances grants one to anyone, already approved and
+  // split however she likes. Everyone else asks for her own — and only an
+  // employee has a salary for it to come off.
+  const decides = can(user, 'hr', 'approve');
+  if (!decides && !requireEmployee(user, res)) return;
   const b = await readBody(req);
-  const uid = user.role === 'admin' ? b.user_id : user.id;
+  const uid = decides ? b.user_id : user.id;
   if (!uid || !b.amount) return send(res, 400, { error: 'amount required' });
-  // admin creates approved advances; staff request pending ones (deduct from current month once approved)
-  const status = user.role === 'admin' ? (b.status || 'approved') : 'pending';
-  const month = user.role === 'admin' ? (b.month || null) : new Date().toISOString().slice(0, 7);
+  // granted advances are approved; requests are pending (deduct from current month once approved)
+  const status = decides ? (b.status || 'approved') : 'pending';
+  // the studio's month, not the world clock's: just after midnight on the 1st in
+  // Cairo it is still the previous month in UTC
+  const month = decides ? (b.month || null) : studioNow().date.slice(0, 7);
   // Split over several months: one plan, and a row per month for the salary to
   // find. The division is to the piastre and whatever is left over rides on the
   // last instalment, so the parts always add back up to what was handed over.
   const n = Math.max(1, Math.min(36, Number(b.instalments) || 1));
-  if (n > 1 && user.role === 'admin') {
+  if (n > 1 && decides) {
     const total = Number(b.amount) || 0;
     const each = Math.round((total / n) * 100) / 100;
     const start = /^\d{4}-\d{2}$/.test(String(b.month || '')) ? String(b.month) : studioNow().date.slice(0, 7);
@@ -1872,44 +2735,55 @@ api['POST /api/advances'] = async (req, res, user) => {
     return send(res, 200, { id: pid, instalments: n });
   }
   const r = await db.prepare('INSERT INTO advances (user_id,amount,month,note,status) VALUES (?,?,?,?,?)').run(uid, b.amount, month, b.note || null, status);
-  if (user.role !== 'admin') await notifyRoles('admin', { type: 'advance', title: `Advance request from ${user.name}`, body: money0(b.amount), link_page: 'staff', actor_name: user.name }, user.id);
+  if (!decides) await notifyRoles('admin', { type: 'advance', title: `Advance request from ${user.name}`, body: money0(b.amount), link_page: 'staff', actor_name: user.name }, user.id);
   send(res, 200, { id: r.lastInsertRowid });
 };
+// Approving or rejecting somebody's advance: HR Approve.
 api['PUT /api/advances/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'hr', 'approve')) return;
   const b = await readBody(req);
   const adv = await db.prepare('SELECT * FROM advances WHERE id=?').get(params.id);
+  if (!adv) return send(res, 404, { error: 'not found' });
   const st = b.status === 'approved' ? 'approved' : 'rejected';
   await db.prepare('UPDATE advances SET status=? WHERE id=?').run(st, params.id);
+  // A plan's monthly instalments are what the salary reads, so they follow the
+  // plan: rejecting it used to leave every month still being deducted.
+  await db.prepare('UPDATE advances SET status=? WHERE parent_id=?').run(st, params.id);
+  // Approved late, for a month whose salary has already gone out: it comes off
+  // the month now running instead of a payslip that is already settled.
+  if (st === 'approved' && adv.month && !adv.parent_id && !adv.instalments) {
+    const settled = await db.prepare('SELECT 1 FROM salary_payments WHERE user_id=? AND month=?').get(adv.user_id, adv.month);
+    const now = studioNow().date.slice(0, 7);
+    if (settled && adv.month < now) await db.prepare('UPDATE advances SET month=? WHERE id=?').run(now, adv.id);
+  }
   if (adv) await notify(adv.user_id, { type: 'advance', title: `Advance request ${st === 'approved' ? 'approved ✅' : 'rejected ❌'}`, body: money0(adv.amount), link_page: 'myrequests', actor_name: user.name });
   send(res, 200, { ok: true });
 };
 /* Ticking an instalment off by hand, for a month whose salary was handed over
    without being recorded here. */
 api['PUT /api/advances/:id/paid'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'payroll', 'edit')) return;
   const b = await readBody(req);
   await db.prepare('UPDATE advances SET paid=? WHERE id=?').run(b.paid ? 1 : 0, params.id);
   send(res, 200, { ok: true });
 };
 /* Deleting a plan takes its instalments with it — they are not advances of their
-   own and leaving them behind would keep deducting for something that is gone. */
+   own and leaving them behind would keep deducting for something that is gone.
+   Removing somebody's advance outright: HR in full. */
 api['DELETE /api/advances/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'hr', 'full')) return;
   await db.prepare('DELETE FROM advances WHERE parent_id=?').run(params.id);
   await db.prepare('DELETE FROM advances WHERE id=?').run(params.id);
   send(res, 200, { ok: true });
 };
 
-// Auto salary breakdown for a staff member in a given month (YYYY-MM). Admin, or the staff themselves.
-/* One month of somebody's pay, worked out day by day. Pulled out of its own
-   endpoint so that a settlement can ask the same question of several months and
-   get the same answer the sheet gives — there is one salary arithmetic here,
-   not two. Returns null when there is no such person. */
-async function salaryFor(id, month) {
-  const u = await db.prepare('SELECT id,name,base_salary,off_days,unpaid_off_days,shift_start,shift_end,left_on FROM users WHERE id=?').get(id);
-  if (!u) return null;
-  const cfg = {}; (await db.prepare('SELECT key,value FROM settings').all()).forEach((r) => { cfg[r.key] = r.value; });
+/* What one hour of somebody's time costs the studio in a month: her salary over
+   the hours that month asks of her. One place for it, so the payslip's overtime
+   and a dress's labour cost can never disagree about what an hour is worth.
+   u needs base_salary, off_days, unpaid_off_days, shift_start, shift_end; cfg is
+   the settings as one object. hourlyBasis also hands back the pieces the
+   payslip goes on to use; hourlyCost is just the rate. */
+function hourlyBasis(u, month, cfg) {
   const base = Number(u.base_salary) || 0;
   // This person's hours if they have their own, the studio's otherwise. Both
   // lateness and overtime are measured from these, so somebody whose day starts
@@ -1920,7 +2794,10 @@ async function salaryFor(id, month) {
   const outMin = hm2min(shiftOut);
   const grace = Number(cfg.late_grace_min) || 0;
   const otMult = Number(cfg.overtime_mult) || 1.5;
-  const workHours = Math.max(1, (outMin - inMin) / 60);
+  // A shift that ends at or before it starts runs past midnight (20:00 to
+  // 04:00 is eight hours, not none), so it wraps instead of falling to one hour
+  // and making every hour worth a whole day's pay.
+  const workHours = Math.max(1, ((outMin > inMin ? outMin : outMin + 1440) - inMin) / 60);
   const off = new Set((u.off_days || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
   // The weekly days that are hers but that the month does not pay for. A day
   // named as both is paid: the kinder reading wins, and the screen does not
@@ -1954,6 +2831,21 @@ async function salaryFor(id, month) {
   }
   if (!owedDays) owedDays = wd;
   const hourly = base / (owedDays * workHours);
+  return { base, shiftIn, shiftOut, inMin, outMin, grace, otMult, workHours, off, unpaidOff, lastDay, wd, daily, owedDays, hourly };
+}
+function hourlyCost(u, month, cfg) { return hourlyBasis(u, month, cfg).hourly; }
+
+// Auto salary breakdown for a staff member in a given month (YYYY-MM). Admin, or the staff themselves.
+/* One month of somebody's pay, worked out day by day. Pulled out of its own
+   endpoint so that a settlement can ask the same question of several months and
+   get the same answer the sheet gives — there is one salary arithmetic here,
+   not two. Returns null when there is no such person. */
+async function salaryFor(id, month) {
+  const u = await db.prepare('SELECT id,name,base_salary,off_days,unpaid_off_days,shift_start,shift_end,left_on FROM users WHERE id=?').get(id);
+  if (!u) return null;
+  const cfg = {}; (await db.prepare('SELECT key,value FROM settings').all()).forEach((r) => { cfg[r.key] = r.value; });
+  // the hour (and the day) this month is worth, shared with dress costing
+  const { base, shiftIn, shiftOut, inMin, outMin, grace, otMult, workHours, off, unpaidOff, lastDay, wd, daily, owedDays, hourly } = hourlyBasis(u, month, cfg);
   // Nobody is absent on a day that has not happened. This is what makes the
   // figure move with each check-in rather than only at the end of the month.
   const today = studioNow().date;
@@ -2106,7 +2998,8 @@ async function salaryFor(id, month) {
 }
 api['GET /api/staff/:id/salary'] = async (req, res, user, url, params) => {
   if (!requireAuth(user, res)) return;
-  if (user.role !== 'admin' && user.id !== Number(params.id)) return send(res, 403, { error: 'forbidden' });
+  // Her own month is always hers to read; anybody else's is payroll's.
+  if (user.id !== Number(params.id) && !need(user, res, 'payroll', 'view')) return;
   const month = url.searchParams.get('month') || studioNow().date.slice(0, 7);
   const out = await salaryFor(params.id, month);
   if (!out) return send(res, 404, { error: 'not found' });
@@ -2125,7 +3018,7 @@ api['GET /api/staff/:id/salary'] = async (req, res, user, url, params) => {
    off once at the end. The answer can be negative, and that is not an error:
    it means she owes the studio rather than the studio owing her. */
 api['GET /api/staff/:id/settlement'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'payroll', 'view')) return;
   const u = await db.prepare('SELECT id,name,base_salary,hire_date,left_on FROM users WHERE id=?').get(params.id);
   if (!u) return send(res, 404, { error: 'not found' });
   const r2 = (x) => Math.round(x * 100) / 100;
@@ -2182,9 +3075,10 @@ api['GET /api/staff/:id/settlement'] = async (req, res, user, url, params) => {
    coming back. It writes what the screen showed and nothing else: one salary
    payment per unpaid month, and every instalment still standing ticked off.
    Each of those rows can be deleted on its own afterwards, so nothing here is
-   a door that only opens one way. */
+   a door that only opens one way. Signing off somebody's leaving pay and
+   closing her advances is payroll Approve. */
 api['POST /api/staff/:id/settlement'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'payroll', 'approve')) return;
   const u = await db.prepare('SELECT id,name,left_on FROM users WHERE id=?').get(params.id);
   if (!u) return send(res, 404, { error: 'not found' });
   if (!u.left_on) return send(res, 400, { error: 'Write down her last day first — a settlement is only for somebody who has left.' });
@@ -2221,34 +3115,59 @@ api['POST /api/staff/:id/settlement'] = async (req, res, user, url, params) => {
 };
 
 // ================= DRESS MATERIAL PURCHASES (invoices + dress-linked lines) =================
+// The dress a material line went on is known by its client's name. Whoever is
+// not shown clients gets the dress number instead: the line still says where
+// the material went, without saying whose dress it is.
+function dressLabels(user, lines) {
+  if (seesClients(user)) return lines;
+  for (const l of lines) if (l.dress_id) l.dress_name = 'Dress #' + l.dress_id;
+  return lines;
+}
 api['GET /api/purchases'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'purchases', 'view')) return;
   const invs = await db.prepare(`SELECT pi.*, (SELECT name FROM vendors WHERE id=pi.vendor_id) vendor_name,
     (SELECT name FROM users WHERE id=pi.paid_by) paid_by_name FROM purchase_invoices pi ORDER BY pi.id DESC`).all();
   for (const inv of invs) {
-    inv.lines = await db.prepare('SELECT l.*, (SELECT customer_name FROM dresses WHERE id=l.dress_id) dress_name FROM purchase_lines l WHERE l.invoice_id=?').all(inv.id);
+    inv.lines = dressLabels(user, await db.prepare(`SELECT l.*, (SELECT customer_name FROM dresses WHERE id=l.dress_id) dress_name, si.name stock_item_name, si.variant stock_item_variant, si.unit FROM purchase_lines l LEFT JOIN stock_items si ON si.id=l.stock_item_id WHERE l.invoice_id=?`).all(inv.id));
     inv.total = inv.lines.reduce((a, x) => a + (x.amount || 0), 0);
   }
   send(res, 200, invs);
 };
 api['POST /api/purchases'] = async (req, res, user) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'purchases', 'edit')) return;
   const b = await readBody(req);
   // every invoice carries who it is from; without it the spending belongs to
   // nobody and never reaches a vendor's report
   const shopName = String(b.shop || '').trim();
   if (!b.vendor_id && !shopName) return send(res, 400, { error: 'a vendor or a shop name is required' });
+  // Lines are checked before anything is written: one bad "To stock" line and
+  // nothing at all is filed. A stock line's amount is qty × unit price.
+  const asked = [];
+  for (const li of (Array.isArray(b.lines) ? b.lines : [])) {
+    if (li && li.to === 'stock') {
+      const l = await purchaseLineAsked(li);
+      if (l.error) return send(res, 400, { error: l.error });
+      asked.push(l);
+    } else if (li && (li.dress_id || li.amount)) asked.push(await purchaseLineAsked(li));
+  }
   const img = await maybeImage(b.image);
   const vid = b.vendor_id || await vendorIdForShop(b.shop); // a typed shop that is already a supplier
-  const r = await db.prepare('INSERT INTO purchase_invoices (shop,vendor_id,image,note,invoice_date,created_by,paid_by) VALUES (?,?,?,?,?,?,?)').run(b.shop || null, vid, img, b.note || null, b.invoice_date || null, user.id, b.paid_by || null);
-  const invId = r.lastInsertRowid;
-  for (const li of (Array.isArray(b.lines) ? b.lines : [])) {
-    if (li && (li.dress_id || li.amount)) await db.prepare('INSERT INTO purchase_lines (invoice_id,dress_id,item,amount) VALUES (?,?,?,?)').run(invId, li.dress_id || null, li.item || null, li.amount || 0);
-  }
-  send(res, 200, { id: invId });
+  // The invoice, its lines and the stock they put on the shelf: one transaction.
+  return stockSend(res, async () => {
+    const invId = await stockTx(async (tx) => {
+      const r = await tx.prepare('INSERT INTO purchase_invoices (shop,vendor_id,image,note,invoice_date,created_by,paid_by) VALUES (?,?,?,?,?,?,?)').run(b.shop || null, vid, img, b.note || null, b.invoice_date || null, user.id, b.paid_by || null);
+      const id = r.lastInsertRowid;
+      for (const l of asked) {
+        if (l.stock) await writeStockLine(tx, id, l, invoiceDay(b.invoice_date), user);
+        else await tx.prepare('INSERT INTO purchase_lines (invoice_id,dress_id,item,amount) VALUES (?,?,?,?)').run(id, l.dress_id || null, l.item || null, l.amount);
+      }
+      return id;
+    });
+    send(res, 200, { id: invId });
+  });
 };
 api['PUT /api/purchases/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'purchases', 'edit')) return;
   const b = await readBody(req); const c = await db.prepare('SELECT * FROM purchase_invoices WHERE id=?').get(params.id);
   if (!c) return send(res, 404, {});
   const img = (b.image && b.image.startsWith('data:')) ? await maybeImage(b.image) : (b.image ?? c.image);
@@ -2259,41 +3178,716 @@ api['PUT /api/purchases/:id'] = async (req, res, user, url, params) => {
 };
 // Move a mis-filed item to the dress it really belongs to (or off a dress entirely)
 api['PUT /api/purchase-lines/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'purchases', 'edit')) return;
   const b = await readBody(req);
   const line = await db.prepare('SELECT * FROM purchase_lines WHERE id=?').get(params.id);
   if (!line) return send(res, 404, { error: 'not found' });
-  await db.prepare('UPDATE purchase_lines SET dress_id=?,item=?,amount=? WHERE id=?')
-    .run(b.dress_id === null ? null : (b.dress_id ?? line.dress_id), b.item ?? line.item, b.amount ?? line.amount, params.id);
-  send(res, 200, { ok: true });
+  const toStock = b.to === 'stock';
+  const stockEdit = line.stock_item_id && (b.qty !== undefined || b.unit_price !== undefined || b.stock_item_id !== undefined);
+  const toDress = line.stock_item_id && (b.to === 'dress' || (b.dress_id !== undefined && b.dress_id !== null));
+  if (!line.stock_item_id && !toStock) {
+    // a dress (or general) line: exactly as it always was
+    await db.prepare('UPDATE purchase_lines SET dress_id=?,item=?,amount=? WHERE id=?')
+      // money is kept to the piastre, so a split later adds back up exactly
+      .run(b.dress_id === null ? null : (b.dress_id ?? line.dress_id), b.item ?? line.item, b.amount == null ? line.amount : cents(b.amount), params.id);
+    return send(res, 200, { ok: true });
+  }
+  if (line.stock_item_id && !toDress && !stockEdit && !toStock) {
+    // only the words on a stock line
+    if (b.item !== undefined) await db.prepare('UPDATE purchase_lines SET item=? WHERE id=?').run(b.item || line.item, line.id);
+    return send(res, 200, { ok: true });
+  }
+  const inv = await db.prepare('SELECT invoice_date FROM purchase_invoices WHERE id=?').get(line.invoice_id);
+  let l = null;
+  if (!toDress) {
+    // the stock line as it will be: what was sent over what it was
+    // What was paid stays what it was unless a new amount is sent — or a new
+    // price per unit, which is a new amount (qty × price). Turning a dress
+    // line into a stock line moves money already spent, so a price that does
+    // not add up to that line's amount is refused rather than quietly
+    // changing vendor spend, the float and the books.
+    const amountSent = b.amount !== undefined && b.amount !== null && b.amount !== '';
+    const amountAsk = amountSent ? b.amount : (b.unit_price !== undefined ? undefined : line.amount);
+    l = await purchaseLineAsked({
+      to: 'stock', stock_item_id: b.stock_item_id ?? line.stock_item_id,
+      qty: b.qty ?? line.qty, unit_price: b.unit_price ?? line.unit_price, amount: amountAsk,
+      item: b.item !== undefined ? b.item : (line.stock_item_id && (b.stock_item_id == null || Number(b.stock_item_id) === line.stock_item_id) ? line.item : null),
+    });
+    if (l.error) return send(res, 400, { error: l.error });
+    if (!line.stock_item_id && !amountSent && Math.abs(l.amount - cents(line.amount)) >= 0.005) {
+      return send(res, 400, { error: `Quantity × price makes ${l.amount}, but this line paid ${cents(line.amount)} — send what was paid (amount) instead` });
+    }
+  }
+  return stockSend(res, async () => {
+    await stockTx(async (tx) => {
+      const cur = await tx.prepare('SELECT * FROM purchase_lines WHERE id=?').get(line.id);
+      if (!cur) throw new StockErr(404, { error: 'not found' });
+      if (cur.stock_item_id) await unstockLine(tx, cur, user); // the old 'in' comes back off the shelf first
+      if (toDress) {
+        await tx.prepare('UPDATE purchase_lines SET dress_id=?, item=?, amount=?, stock_item_id=NULL, qty=NULL, unit_price=NULL, stock_move_id=NULL WHERE id=?')
+          .run(b.dress_id || null, b.item ?? cur.item, b.amount == null ? cur.amount : cents(b.amount), cur.id);
+      } else {
+        await writeStockLine(tx, cur.invoice_id, l, invoiceDay(inv && inv.invoice_date), user, cur.id);
+      }
+    });
+    send(res, 200, { ok: true });
+  });
 };
 // Items are added to and taken off an invoice after the fact — a forgotten roll
 // of tulle, a line entered twice. The invoice total is the sum of its lines, so
 // both keep it honest without the total being stored anywhere.
 api['POST /api/purchases/:id/lines'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  if (!need(user, res, 'purchases', 'edit')) return;
   const b = await readBody(req);
-  if (!await db.prepare('SELECT id FROM purchase_invoices WHERE id=?').get(params.id)) return send(res, 404, { error: 'not found' });
+  const inv = await db.prepare('SELECT id, invoice_date FROM purchase_invoices WHERE id=?').get(params.id);
+  if (!inv) return send(res, 404, { error: 'not found' });
+  if (b.to === 'stock') {
+    const l = await purchaseLineAsked(b);
+    if (l.error) return send(res, 400, { error: l.error });
+    return stockSend(res, async () => {
+      const id = await stockTx((tx) => writeStockLine(tx, inv.id, l, invoiceDay(inv.invoice_date), user));
+      send(res, 200, { id });
+    });
+  }
   const r = await db.prepare('INSERT INTO purchase_lines (invoice_id,dress_id,item,amount) VALUES (?,?,?,?)')
-    .run(params.id, b.dress_id || null, b.item || null, Number(b.amount) || 0);
+    .run(params.id, b.dress_id || null, b.item || null, cents(b.amount));
   send(res, 200, { id: r.lastInsertRowid });
 };
+// A stock line takes its stock back off the shelf with it — refused (and
+// nothing deleted) when some of it may already have been used.
 api['DELETE /api/purchase-lines/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
-  await db.prepare('DELETE FROM purchase_lines WHERE id=?').run(params.id);
-  send(res, 200, { ok: true });
+  if (!need(user, res, 'purchases', 'edit')) return;
+  const line = await db.prepare('SELECT * FROM purchase_lines WHERE id=?').get(params.id);
+  if (!line || !line.stock_item_id) {
+    await db.prepare('DELETE FROM purchase_lines WHERE id=?').run(params.id);
+    return send(res, 200, { ok: true });
+  }
+  return stockSend(res, async () => {
+    await stockTx(async (tx) => {
+      const cur = await tx.prepare('SELECT * FROM purchase_lines WHERE id=?').get(line.id);
+      if (!cur) return;
+      await unstockLine(tx, cur, user);
+      await tx.prepare('DELETE FROM purchase_lines WHERE id=?').run(cur.id);
+    });
+    send(res, 200, { ok: true });
+  });
 };
 api['DELETE /api/purchases/:id'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
-  await db.prepare('DELETE FROM purchase_lines WHERE invoice_id=?').run(params.id);
-  await db.prepare('DELETE FROM purchase_invoices WHERE id=?').run(params.id);
+  if (!need(user, res, 'purchases', 'edit')) return;
+  const hasStock = (await db.prepare('SELECT COUNT(*) c FROM purchase_lines WHERE invoice_id=? AND stock_item_id IS NOT NULL').get(params.id)).c;
+  if (!hasStock) {
+    await db.prepare('DELETE FROM purchase_lines WHERE invoice_id=?').run(params.id);
+    await db.prepare('DELETE FROM purchase_invoices WHERE id=?').run(params.id);
+    return send(res, 200, { ok: true });
+  }
+  return stockSend(res, async () => {
+    await stockTx(async (tx) => {
+      for (const l of await tx.prepare('SELECT * FROM purchase_lines WHERE invoice_id=? AND stock_item_id IS NOT NULL ORDER BY id DESC').all(params.id)) await unstockLine(tx, l, user);
+      await tx.prepare('DELETE FROM purchase_lines WHERE invoice_id=?').run(params.id);
+      await tx.prepare('DELETE FROM purchase_invoices WHERE id=?').run(params.id);
+    });
+    send(res, 200, { ok: true });
+  });
+};
+
+// ================= STOCK (a shelf between the shop and the dress) =================
+// The accounting, in one place:
+// - Buying into stock is money out the day it is bought. The invoice line
+//   keeps its `amount` (= qty × unit price, worked out here), so vendor spend
+//   (vendorPurchases), the float (floatFor, through purchase_invoices.paid_by)
+//   and the cash statement of GET /api/books (materials per month = invoice
+//   lines) count it exactly as before, with no change there. It is NOT a
+//   dress cost.
+// - A dress's materials = purchase lines put on it (as before) + stock USED on
+//   it. A use is priced at the item's weighted average cost at that moment
+//   (value ÷ qty on the shelf) and that price is stored on the move, so later
+//   buys at other prices never rewrite what an earlier dress cost.
+// - What is still on the shelf (qty × average = stock_items.value) is an
+//   asset, shown on the Stock screen; it is not a cost of anything yet.
+// - A count fix that takes stock away (waste, lost, returned to shop, counted
+//   wrong) is a studio cost, not a dress cost; one that adds (found extra) is
+//   a gain (a negative cost). It shows under Studio costs (GET
+//   /api/stock/writeoffs) and in the books' "worth" view. It is never written
+//   into `expenses`: that would count the same money twice in the cash
+//   statement and move nobody's float. Stock used on a dress that was later
+//   deleted is treated the same way (the material was cut and is gone).
+// - Opening counts move no money (it was paid for before the app kept stock);
+//   their value becomes a dress cost when used.
+// So every piastre spent into stock is, in the worth view, in exactly one
+// place: on a dress, written off as a studio cost, or still on the shelf:
+//   opening + bought − used − written_off == on hand   (per item and in total)
+// and stock_items.qty/value always equal the sum of that item's moves.
+//
+// Moves are never edited or deleted. A mistake is reversed by an 'undo' move
+// (qty and value exactly opposite) and the reversed move is marked
+// undone_by_move; "live" = not undone and not itself an undo.
+//
+// Every write runs in ONE write transaction with a compare-and-set on the
+// item row (UPDATE … WHERE qty = what was just read), and, inside this
+// process, one at a time (stockTx), so two people at once can never take more
+// than is left.
+const STOCK_UNITS = ['m', 'piece', 'kg', 'spool', 'roll', 'yard'];
+const STOCK_WHOLE = new Set(['piece', 'spool', 'roll']);
+const STOCK_CATS = ['fabric', 'lace', 'tulle', 'beads', 'thread', 'notions', 'other'];
+const STOCK_REASONS = ['waste', 'lost', 'returned', 'counted_wrong', 'found_extra'];
+const STOCK_EPS = 0.0005;
+const q3 = (x) => Math.round((Number(x) || 0) * 1000) / 1000;
+const r4 = (x) => Math.round((Number(x) || 0) * 10000) / 10000;
+const isEmployee = (u) => !!u && EMPLOYEE_ROLES.includes(u.role);
+// Who sees the shelf (quantities, names, who and when): the workroom.
+const seesStock = (u) => can(u, 'dresses', 'view') || can(u, 'purchases', 'view');
+// Who sees what it is worth: buyers, whoever has the money flag, and admin and
+// managers who see the shelf (user decision 2026-12-07: managers see stock
+// values even when Purchases or the money flag is off for them). Staff never do.
+const seesStockMoney = (u) => can(u, 'purchases', 'view') || seesMoney(u)
+  || (!!u && ['admin', 'manager'].includes(u.role) && seesStock(u));
+// Who runs the shelf: items, opening counts, count fixes, any undo — admin
+// and managers (decision): a buyer (purchases Edit), or someone who runs the
+// dresses (dresses Edit: managers have it, staff do not). Kept apart from
+// Purchases on purpose: a studio that hides Purchases from its managers still
+// lets them fix counts and add materials. BUYING into stock is a purchase and
+// stays on purchases Edit (POST /api/purchases).
+const managesStock = (u) => can(u, 'purchases', 'edit') || (isEmployee(u) && can(u, 'dresses', 'edit'));
+const STOCK_MONEY_KEYS = ['unit_cost', 'value', 'value_after', 'avg_cost', 'amount', 'cost', 'unit_price'];
+// Without stock money, every figure in EGP goes; quantities stay.
+function stockView(user, o) {
+  if (seesStockMoney(user)) return o;
+  const strip = (x) => {
+    if (Array.isArray(x)) return x.map(strip);
+    if (x && typeof x === 'object') {
+      const out = {};
+      for (const [k, v] of Object.entries(x)) if (!STOCK_MONEY_KEYS.includes(k)) out[k] = strip(v);
+      return out;
+    }
+    return x;
+  };
+  return strip(o);
+}
+class StockErr extends Error {
+  constructor(code, body) { super(body.error || 'stock'); this.code = code; this.body = body; }
+}
+const STOCK_RACE = 'STOCK_RACE';
+// One stock write at a time in this process (writers would otherwise wait on
+// SQLite's lock synchronously); a race with another process is caught by the
+// compare-and-set and retried with a fresh read.
+let stockChain = Promise.resolve();
+function stockTx(fn) {
+  const run = stockChain.then(async () => {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try { return await db.transaction(fn); }
+      catch (e) {
+        const busy = e && (e.message === STOCK_RACE || /SQLITE_BUSY|database is locked/i.test(String(e.code || '') + ' ' + String(e.message || '')));
+        if (!busy) throw e;
+        await new Promise((r) => setTimeout(r, 20 + Math.random() * 60 * (attempt + 1)));
+      }
+    }
+    throw new StockErr(409, { error: 'Somebody changed this item at the same moment — try again' });
+  });
+  stockChain = run.catch(() => {});
+  return run;
+}
+// Answers a StockErr as itself; anything else is a real failure.
+async function stockSend(res, fn) {
+  try { return await fn(); }
+  catch (e) { if (e instanceof StockErr) return send(res, e.code, e.body); throw e; }
+}
+// Upper limits: nothing a studio buys or counts comes near them, and they keep
+// every product (qty × price) a finite number of piastres.
+const STOCK_MAX_QTY = 100000;
+const STOCK_MAX_PRICE = 10000000;
+const STOCK_MAX_AMOUNT = 1000000000;
+// A number as sent: a JSON number or a numeric string — never true, [2] or {}.
+function numIn(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  if (typeof raw === 'string' && /^\s*[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?\s*$/i.test(raw)) return Number(raw);
+  return NaN;
+}
+// A price per unit (or cost per unit): zero or more, at most STOCK_MAX_PRICE.
+function stockPrice(raw) {
+  const p = numIn(raw);
+  if (!Number.isFinite(p) || p < 0 || p > STOCK_MAX_PRICE) return null;
+  return p;
+}
+// A note on a move: text only, at most 300 characters.
+const stockNote = (x) => (typeof x === 'string' ? x.trim().slice(0, 300) || null : null);
+// An id as sent: a whole number above zero, else null.
+const stockId = (x) => { const n = typeof x === 'number' || typeof x === 'string' ? Number(x) : NaN; return Number.isInteger(n) && n > 0 ? n : null; };
+const unitWord = (u, q) => (u === 'm' ? 'm' : u === 'piece' ? (Math.abs(q) === 1 ? 'piece' : 'pieces') : u === 'kg' ? 'kg' : u === 'yard' ? (Math.abs(q) === 1 ? 'yard' : 'yards') : (Math.abs(q) === 1 ? u : u + 's'));
+// A quantity as typed, checked against the item's unit.
+function stockQty(raw, unit, { zero = false } = {}) {
+  const n = numIn(raw);
+  if (!Number.isFinite(n)) return { error: 'Enter a quantity' };
+  if (Math.abs(n) > STOCK_MAX_QTY) return { error: `At most ${STOCK_MAX_QTY.toLocaleString('en-US')} at a time` };
+  const q = q3(n);
+  if (zero ? q < 0 : !(q > 0)) return { error: zero ? 'The count cannot be below zero' : 'The quantity must be above zero' };
+  if (STOCK_WHOLE.has(unit) && Math.abs(q - Math.round(q)) > STOCK_EPS) return { error: 'Whole pieces only' };
+  return { q };
+}
+// What taking q out of this item costs: its weighted average, and the whole
+// remaining value when it empties the shelf (no piastre left on an empty shelf).
+function stockOut(item, q) {
+  const qty = Number(item.qty) || 0, value = Number(item.value) || 0;
+  const unit_cost = qty > 0 ? r4(value / qty) : null;
+  if (Math.abs(q - qty) < STOCK_EPS) return { cost: cents(value), unit_cost };
+  return { cost: cents(qty > 0 ? (q * value) / qty : 0), unit_cost };
+}
+const LIVE = "undone_by_move IS NULL AND kind <> 'undo'";
+async function readItem(q, id) {
+  return q.prepare('SELECT * FROM stock_items WHERE id=?').get(id);
+}
+// The one guarded write: item row (compare-and-set on the qty just read) and
+// its move, inside the caller's transaction. m.qty / m.value are signed.
+async function stockMove(tx, item, m, user) {
+  // an archived item holds nothing: stock never goes back onto it (an undo
+  // of a use, a count, a purchase) until it is brought back
+  if (m.qty > 0 && !item.active) throw new StockErr(409, { error: 'This material is archived — bring it back first' });
+  let newQty = q3((Number(item.qty) || 0) + m.qty);
+  let value = cents(m.value);
+  if (newQty < -STOCK_EPS) throw new StockErr(409, { error: `Only ${q3(item.qty)} ${unitWord(item.unit, item.qty)} left`, left: q3(item.qty), unit: item.unit });
+  if (Math.abs(newQty) < STOCK_EPS) { newQty = 0; value = cents(-(Number(item.value) || 0)); }
+  const newValue = newQty === 0 ? 0 : cents((Number(item.value) || 0) + value);
+  const r = await tx.prepare("UPDATE stock_items SET qty=?, value=?, updated_at=datetime('now') WHERE id=? AND qty=?")
+    .run(newQty, newValue, item.id, item.qty);
+  if (r.changes !== 1) throw new Error(STOCK_RACE);
+  const ins = await tx.prepare(`INSERT INTO stock_moves (item_id,kind,qty,value,unit_cost,qty_after,value_after,dress_id,purchase_line_id,reason,note,date,day,undo_of,created_by)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(item.id, m.kind, q3(m.qty), value, m.unit_cost ?? null, newQty, newValue,
+    m.dress_id || null, m.purchase_line_id || null, m.reason || null, m.note || null, m.date || studioNow().date, studioNow().date, m.undo_of || null, user.id);
+  item.qty = newQty; item.value = newValue; // later moves in the same transaction see this
+  return { move_id: ins.lastInsertRowid, qty_after: newQty, value_after: newValue, value };
+}
+// Can this person reverse this move? null = yes, else why not. The same
+// function feeds can_undo on every screen and the undo endpoint, so the button
+// and the server never disagree. `later` = the item's moves (any order).
+function undoProblem(user, m, later, item, today = studioNow().date) {
+  if (m.kind === 'undo') return { code: 400, error: 'An undo cannot be undone — do the thing again instead' };
+  if (m.undone_by_move) return { code: 409, error: 'This was already undone' };
+  if (m.kind === 'in') return { code: 409, error: 'This came from a purchase — change the purchase instead' };
+  if (m.kind === 'use') {
+    if (!managesStock(user)) {
+      if (!isEmployee(user) || m.created_by !== user.id) return { code: 403, error: 'Only your own — ask Dalia or a manager' };
+      if (m.day !== today) return { code: 403, error: 'Only the same day — ask Dalia or a manager' };
+    }
+  } else if (!managesStock(user)) return { code: 403, error: 'Only Dalia or a manager can undo this' };
+  if (m.qty < 0 && item && item.active !== undefined && !item.active) return { code: 409, error: 'This material is archived — bring it back first' };
+  if (m.qty > 0) {
+    const used = (later || []).some((x) => x.item_id === m.item_id && x.id > m.id && (x.kind === 'use' || x.kind === 'adjust') && !x.undone_by_move);
+    if (used || (item && q3(item.qty - m.qty) < -STOCK_EPS)) return { code: 409, error: 'Some of it has been used since — fix the count instead' };
+  }
+  return null;
+}
+// Reverse one move exactly (inside the caller's transaction): the stock and
+// the value it moved go back to the piastre, so a dress loses exactly what it
+// got. `force` skips the person's rights (a purchase edit has its own).
+async function reverseMove(tx, moveId, user, note, { force = false } = {}) {
+  const m = await tx.prepare('SELECT * FROM stock_moves WHERE id=?').get(moveId);
+  if (!m) throw new StockErr(404, { error: 'not found' });
+  const item = await readItem(tx, m.item_id);
+  const later = m.qty > 0 ? await tx.prepare(`SELECT id,item_id,kind,undone_by_move FROM stock_moves WHERE item_id=? AND id>? AND kind IN ('use','adjust') AND undone_by_move IS NULL`).all(m.item_id, m.id) : [];
+  const p = undoProblem(force ? { role: 'admin', _rights: rights.presetFor('admin') } : user, force && m.kind === 'in' ? { ...m, kind: 'opening' } : m, later, item);
+  if (p) throw new StockErr(p.code, { error: p.error });
+  const out = await stockMove(tx, item, { kind: 'undo', qty: -m.qty, value: -m.value, unit_cost: m.unit_cost, dress_id: m.dress_id, purchase_line_id: m.purchase_line_id, note: note || null, date: studioNow().date, undo_of: m.id }, user);
+  const r = await tx.prepare("UPDATE stock_moves SET undone_by_move=?, undone_at=datetime('now'), undone_by=? WHERE id=? AND undone_by_move IS NULL").run(out.move_id, user.id, m.id);
+  if (r.changes !== 1) throw new Error(STOCK_RACE);
+  return { undo_move_id: out.move_id, qty_after: out.qty_after, value_after: out.value_after };
+}
+// A date someone picked for a move: a real day, not one still to come.
+function stockDate(raw, { maxBack = null } = {}) {
+  const today = studioNow().date;
+  if (raw == null || raw === '') return { date: today };
+  if (!isDay(raw)) return { error: 'Pick a real date' };
+  if (raw > today) return { error: 'Not a day still to come' };
+  if (maxBack != null) {
+    const back = new Date(Date.parse(today + 'T00:00:00Z') - maxBack * 86400000).toISOString().slice(0, 10);
+    if (raw < back) return { error: `Only the last ${maxBack} days — ask Dalia or a manager for an older one` };
+  }
+  return { date: raw };
+}
+// Item fields as sent, checked. `cur` = the item being edited (null = new).
+function stockItemFields(b, cur) {
+  const out = {};
+  if (!cur || b.name !== undefined) {
+    const name = String(b.name ?? '').trim();
+    if (!name || name.length > 80) return { error: 'A name of 1 to 80 characters' };
+    out.name = name;
+  }
+  if (b.variant !== undefined) {
+    const v = b.variant == null ? '' : String(b.variant).trim();
+    if (v.length > 60) return { error: 'The colour / kind is at most 60 characters' };
+    out.variant = v || null;
+  }
+  if (!cur || b.category !== undefined) {
+    if (!STOCK_CATS.includes(b.category)) return { error: 'Pick a category' };
+    out.category = b.category;
+  }
+  if (!cur || b.unit !== undefined) {
+    if (!STOCK_UNITS.includes(b.unit)) return { error: 'Pick a unit: ' + STOCK_UNITS.join(', ') };
+    out.unit = b.unit;
+  }
+  if (b.warn_level !== undefined) {
+    if (b.warn_level === null || b.warn_level === '') out.warn_level = null;
+    else {
+      const w = numIn(b.warn_level);
+      if (!Number.isFinite(w) || w < 0 || w > STOCK_MAX_QTY) return { error: 'The warn level is a number, zero or more' };
+      out.warn_level = q3(w);
+    }
+  }
+  if (b.note !== undefined) out.note = b.note == null ? null : String(b.note).slice(0, 500);
+  return { fields: out };
+}
+// Per-item figures from the live moves, for the list and the item page.
+async function stockFigures(ids) {
+  const fig = {};
+  if (!ids.length) return fig;
+  const rows = await db.prepare(`SELECT item_id,
+      SUM(CASE WHEN kind IN ('opening','in') THEN qty ELSE 0 END) bought_qty,
+      -SUM(CASE WHEN kind='use' THEN qty ELSE 0 END) used_qty,
+      -SUM(CASE WHEN kind='adjust' THEN qty ELSE 0 END) written_off_qty,
+      COUNT(DISTINCT CASE WHEN kind='use' THEN dress_id END) used_on_dresses
+    FROM stock_moves WHERE ${LIVE} AND item_id IN (${ids.map(() => '?').join(',')}) GROUP BY item_id`).all(...ids);
+  for (const r of rows) fig[r.item_id] = r;
+  return fig;
+}
+function itemShape(i, f) {
+  const qty = q3(i.qty);
+  return {
+    id: i.id, name: i.name, variant: i.variant, category: i.category, unit: i.unit, photo: i.photo, note: i.note,
+    warn_level: i.warn_level, active: i.active ? 1 : 0, qty,
+    low: i.warn_level != null && qty <= Number(i.warn_level) + STOCK_EPS,
+    bought_qty: q3(f ? f.bought_qty : 0), used_qty: q3(f ? f.used_qty : 0), written_off_qty: q3(f ? f.written_off_qty : 0),
+    used_on_dresses: f ? Number(f.used_on_dresses) || 0 : 0,
+    avg_cost: qty > 0 ? cents(i.value / qty) : null, value: cents(i.value),
+  };
+}
+
+api['GET /api/stock'] = async (req, res, user, url) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const where = [];
+  const a = [];
+  if (url.searchParams.get('archived') !== '1') where.push('active=1');
+  const cat = url.searchParams.get('category');
+  if (cat) { where.push('category=?'); a.push(cat); }
+  const q = String(url.searchParams.get('q') || '').trim();
+  if (q) { where.push("(name LIKE ? OR COALESCE(variant,'') LIKE ? OR COALESCE(note,'') LIKE ?)"); a.push(`%${q}%`, `%${q}%`, `%${q}%`); }
+  const rows = await db.prepare(`SELECT * FROM stock_items ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`).all(...a);
+  const fig = await stockFigures(rows.map((r) => r.id));
+  const items = rows.map((r) => itemShape(r, fig[r.id]))
+    .sort((x, y) => (y.low - x.low) || (x.name < y.name ? -1 : x.name > y.name ? 1 : x.id - y.id));
+  const totals = { value: cents(items.reduce((s, i) => s + i.value, 0)), low_count: items.filter((i) => i.low && i.active).length, count: items.length };
+  send(res, 200, stockView(user, { items, totals }));
+};
+api['GET /api/stock/low'] = async (req, res, user) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const items = await db.prepare(`SELECT id, name, variant, qty, unit, warn_level FROM stock_items
+    WHERE active=1 AND warn_level IS NOT NULL AND qty <= warn_level + ${STOCK_EPS} ORDER BY qty / NULLIF(warn_level,0), name`).all();
+  for (const i of items) i.qty = q3(i.qty);
+  send(res, 200, { count: items.length, items });
+};
+api['GET /api/stock/items/:id'] = async (req, res, user, url, params) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const i = await readItem(db, params.id);
+  if (!i) return send(res, 404, { error: 'not found' });
+  const fig = await stockFigures([i.id]);
+  const moves = await db.prepare(`SELECT m.*, u.name by_name, d.customer_name, d.delivery_date
+    FROM stock_moves m LEFT JOIN users u ON u.id=m.created_by LEFT JOIN dresses d ON d.id=m.dress_id
+    WHERE m.item_id=? ORDER BY m.id DESC`).all(i.id);
+  const today = studioNow().date;
+  const out = itemShape(i, fig[i.id]);
+  out.moves = moves.map((m) => ({
+    id: m.id, kind: m.kind, qty: q3(m.qty), value: cents(m.value), unit_cost: m.unit_cost, qty_after: m.qty_after, value_after: m.value_after,
+    dress_id: m.dress_id, dress_label: m.dress_id ? dressTag(user, { id: m.dress_id, customer_name: m.customer_name, delivery_date: m.delivery_date }, { due: false }) : (m.kind === 'use' ? 'A removed dress' : null),
+    purchase_line_id: m.purchase_line_id, reason: m.reason, note: m.note, date: m.date, day: m.day, by_name: m.by_name || 'Removed person',
+    undone: !!m.undone_by_move, undo_of: m.undo_of, can_undo: !undoProblem(user, m, moves, i, today),
+  }));
+  send(res, 200, stockView(user, out));
+};
+api['POST /api/stock/items'] = async (req, res, user) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const c = stockItemFields(b, null);
+  if (c.error) return send(res, 400, { error: c.error });
+  let opening = null;
+  if (b.opening) {
+    const qq = stockQty(b.opening.qty, c.fields.unit);
+    if (qq.error) return send(res, 400, { error: qq.error });
+    const p = stockPrice(b.opening.unit_cost);
+    if (p == null) return send(res, 400, { error: 'The opening cost per unit is a number, zero or more' });
+    const d = stockDate(b.opening.date);
+    if (d.error) return send(res, 400, { error: d.error });
+    opening = { q: qq.q, p, date: d.date, note: stockNote(b.opening.note) };
+  }
+  const photo = b.photo ? await maybeImage(b.photo) : null;
+  const f = c.fields;
+  return stockSend(res, async () => {
+    const out = await stockTx(async (tx) => {
+      const r = await tx.prepare('INSERT INTO stock_items (name,variant,category,unit,warn_level,photo,note,created_by) VALUES (?,?,?,?,?,?,?,?)')
+        .run(f.name, f.variant ?? null, f.category, f.unit, f.warn_level ?? null, photo, f.note ?? null, user.id);
+      const id = r.lastInsertRowid;
+      if (opening) {
+        const item = await readItem(tx, id);
+        await stockMove(tx, item, { kind: 'opening', qty: opening.q, value: cents(opening.q * opening.p), unit_cost: opening.p, date: opening.date, note: opening.note }, user);
+      }
+      return { id };
+    });
+    send(res, 200, out);
+  });
+};
+api['PUT /api/stock/items/:id'] = async (req, res, user, url, params) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const cur = await readItem(db, params.id);
+  if (!cur) return send(res, 404, { error: 'not found' });
+  const b = await readBody(req);
+  const c = stockItemFields(b, cur);
+  if (c.error) return send(res, 400, { error: c.error });
+  const f = c.fields;
+  if (f.unit && f.unit !== cur.unit) {
+    const any = await db.prepare('SELECT COUNT(*) c FROM stock_moves WHERE item_id=?').get(cur.id);
+    if (any.c) return send(res, 400, { error: 'The unit is fixed once the item has a history' });
+  }
+  if (b.active !== undefined) {
+    f.active = b.active ? 1 : 0;
+    if (!f.active && Math.abs(Number(cur.qty)) > STOCK_EPS) return send(res, 409, { error: 'Fix the count to 0 first' });
+  }
+  if (b.photo !== undefined) f.photo = b.photo ? ((String(b.photo).startsWith('data:')) ? await maybeImage(b.photo) : cur.photo) : null;
+  const keys = Object.keys(f);
+  if (!keys.length) return send(res, 200, { ok: true });
+  // inside the stock lock, on a fresh read: an item is archived only while it
+  // really holds nothing (a purchase or an undo at the same moment waits)
+  return stockSend(res, async () => {
+    await stockTx(async (tx) => {
+      if (f.active === 0) {
+        const it = await readItem(tx, cur.id);
+        if (!it || Math.abs(Number(it.qty)) > STOCK_EPS) throw new StockErr(409, { error: 'Fix the count to 0 first' });
+      }
+      await tx.prepare(`UPDATE stock_items SET ${keys.map((k) => k + '=?').join(',')}, updated_at=datetime('now') WHERE id=?`).run(...keys.map((k) => f[k]), cur.id);
+    });
+    send(res, 200, { ok: true });
+  });
+};
+api['DELETE /api/stock/items/:id'] = async (req, res, user, url, params) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const cur = await readItem(db, params.id);
+  if (!cur) return send(res, 404, { error: 'not found' });
+  const n = (await db.prepare('SELECT COUNT(*) c FROM stock_moves WHERE item_id=?').get(cur.id)).c
+    + (await db.prepare('SELECT COUNT(*) c FROM purchase_lines WHERE stock_item_id=?').get(cur.id)).c;
+  if (n) return send(res, 409, { error: 'It has history — archive it instead' });
+  await db.prepare('DELETE FROM stock_items WHERE id=?').run(cur.id);
   send(res, 200, { ok: true });
 };
+// The one opening count of a new item: what was already on the shelf when the
+// app started keeping stock, at a cost per unit the studio enters. No money
+// moves (it was paid for before).
+api['POST /api/stock/items/:id/opening'] = async (req, res, user, url, params) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const cur = await readItem(db, params.id);
+  if (!cur) return send(res, 404, { error: 'not found' });
+  if (!cur.active) return send(res, 400, { error: 'This item is archived' });
+  const qq = stockQty(b.qty, cur.unit);
+  if (qq.error) return send(res, 400, { error: qq.error });
+  const p = stockPrice(b.unit_cost);
+  if (p == null) return send(res, 400, { error: 'The cost per unit is a number, zero or more' });
+  const d = stockDate(b.date);
+  if (d.error) return send(res, 400, { error: d.error });
+  return stockSend(res, async () => {
+    const out = await stockTx(async (tx) => {
+      const live = await tx.prepare(`SELECT COUNT(*) c FROM stock_moves WHERE item_id=? AND ${LIVE}`).get(cur.id);
+      if (live.c) throw new StockErr(409, { error: 'Opening count is only for a new item — use Fix count' });
+      const item = await readItem(tx, cur.id);
+      const m = await stockMove(tx, item, { kind: 'opening', qty: qq.q, value: cents(qq.q * p), unit_cost: p, date: d.date, note: stockNote(b.note) }, user);
+      return { move_id: m.move_id, qty: m.qty_after, value: m.value_after };
+    });
+    send(res, 200, stockView(user, out));
+  });
+};
+// "The app says X, I counted Y." The difference is an adjust move: out at the
+// average (a studio cost), or in (found extra) at the average — or, on an
+// empty shelf, at the last price the item had.
+api['POST /api/stock/items/:id/count'] = async (req, res, user, url, params) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const cur = await readItem(db, params.id);
+  if (!cur) return send(res, 404, { error: 'not found' });
+  if (!cur.active) return send(res, 400, { error: 'This item is archived' });
+  const cq = stockQty(b.counted, cur.unit, { zero: true });
+  if (cq.error) return send(res, 400, { error: cq.error });
+  if (!Number.isFinite(numIn(b.expected_qty))) return send(res, 400, { error: 'Say what the app showed (expected_qty)' });
+  if (!STOCK_REASONS.includes(b.reason)) return send(res, 400, { error: 'Pick a reason' });
+  const d = stockDate(b.date);
+  if (d.error) return send(res, 400, { error: d.error });
+  return stockSend(res, async () => {
+    const out = await stockTx(async (tx) => {
+      const item = await readItem(tx, cur.id);
+      if (Math.abs(q3(item.qty) - q3(b.expected_qty)) > STOCK_EPS) throw new StockErr(409, { error: `Someone changed it while you counted: the app now says ${q3(item.qty)} ${unitWord(item.unit, item.qty)}`, qty: q3(item.qty) });
+      const diff = q3(cq.q - item.qty);
+      if (Math.abs(diff) < STOCK_EPS) throw new StockErr(400, { error: 'Nothing to fix — the count matches' });
+      if (diff > 0 && !['found_extra', 'counted_wrong'].includes(b.reason)) throw new StockErr(400, { error: 'More than the app says: "Found extra" or "Counted wrong before"' });
+      if (diff < 0 && b.reason === 'found_extra') throw new StockErr(400, { error: 'Less than the app says: pick why it is gone' });
+      let value, unit_cost;
+      if (diff < 0) { const o = stockOut(item, -diff); value = -o.cost; unit_cost = o.unit_cost; }
+      else {
+        if (item.qty > STOCK_EPS) unit_cost = r4(item.value / item.qty);
+        else {
+          const last = await tx.prepare('SELECT unit_cost FROM stock_moves WHERE item_id=? AND unit_cost IS NOT NULL ORDER BY id DESC LIMIT 1').get(item.id);
+          unit_cost = last ? Number(last.unit_cost) || 0 : 0;
+        }
+        value = item.qty > STOCK_EPS ? cents((diff * item.value) / item.qty) : cents(diff * unit_cost);
+      }
+      const m = await stockMove(tx, item, { kind: 'adjust', qty: diff, value, unit_cost, reason: b.reason, note: stockNote(b.note), date: d.date }, user);
+      return { move_id: m.move_id, qty_after: m.qty_after, value: m.value, unit_cost };
+    });
+    send(res, 200, stockView(user, out));
+  });
+};
+// Take stock onto a dress. Anyone who works here and sees the dress book. A
+// DELIVERED dress is allowed too (late alterations: the dress comes back and
+// is let out, so the material goes on her cost after delivery); a removed
+// dress is gone (404) and a written-off one is closed. The dress's cost is
+// qty × the average at this moment, stored on the move.
+api['POST /api/dresses/:id/stock-uses'] = async (req, res, user, url, params) => {
+  if (!isEmployee(user) || !seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const dress = await db.prepare('SELECT id, status, written_off FROM dresses WHERE id=?').get(params.id);
+  if (!dress) return send(res, 404, { error: 'not found' });
+  if (dress.written_off) return send(res, 400, { error: 'This dress was written off — stock cannot go on it' });
+  const sid = stockId(b.stock_item_id);
+  const cur = sid ? await readItem(db, sid) : null;
+  if (!cur) return send(res, 400, { error: 'Pick a material' });
+  if (!cur.active) return send(res, 400, { error: 'This material is archived' });
+  const qq = stockQty(b.qty, cur.unit);
+  if (qq.error) return send(res, 400, { error: qq.error });
+  const d = stockDate(b.date, { maxBack: managesStock(user) ? null : 7 });
+  if (d.error) return send(res, 400, { error: d.error });
+  return stockSend(res, async () => {
+    const out = await stockTx(async (tx) => {
+      const item = await readItem(tx, cur.id);
+      if (qq.q > q3(item.qty) + STOCK_EPS) throw new StockErr(409, { error: `Only ${q3(item.qty)} ${unitWord(item.unit, item.qty)} left`, left: q3(item.qty), unit: item.unit });
+      const o = stockOut(item, qq.q);
+      const m = await stockMove(tx, item, { kind: 'use', qty: -qq.q, value: -o.cost, unit_cost: o.unit_cost, dress_id: dress.id, date: d.date, note: stockNote(b.note) }, user);
+      return { move_id: m.move_id, qty_after: m.qty_after, unit: item.unit, cost: o.cost, unit_cost: o.unit_cost };
+    });
+    send(res, 200, stockView(user, out));
+  });
+};
+api['GET /api/dresses/:id/stock-uses'] = async (req, res, user, url, params) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const rows = await db.prepare(`SELECT m.*, i.name, i.variant, i.unit, i.active item_active, i.qty item_qty, u.name by_name FROM stock_moves m
+    JOIN stock_items i ON i.id=m.item_id LEFT JOIN users u ON u.id=m.created_by
+    WHERE m.dress_id=? AND m.kind='use' ORDER BY m.date DESC, m.id DESC`).all(params.id);
+  const today = studioNow().date;
+  send(res, 200, stockView(user, rows.map((m) => ({
+    move_id: m.id, item_id: m.item_id, name: m.name, variant: m.variant, unit: m.unit, qty: q3(-m.qty), date: m.date, day: m.day,
+    by_name: m.by_name || 'Removed person', cost: cents(-m.value), unit_cost: m.unit_cost, note: m.note,
+    undone: !!m.undone_by_move, can_undo: !undoProblem(user, m, [], { active: m.item_active, qty: m.item_qty }, today),
+  }))));
+};
+api['POST /api/stock/moves/:id/undo'] = async (req, res, user, url, params) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const m = await db.prepare('SELECT * FROM stock_moves WHERE id=?').get(params.id);
+  if (!m) return send(res, 404, { error: 'not found' });
+  // the rights part first, outside the lock, so a refusal is quick and clear
+  const p = undoProblem(user, m, [], null);
+  if (p) return send(res, p.code, { error: p.error });
+  return stockSend(res, async () => {
+    const out = await stockTx((tx) => reverseMove(tx, m.id, user, stockNote(b.note)));
+    send(res, 200, stockView(user, out));
+  });
+};
+// Stock written off = a studio cost (finance). Live count fixes (sign
+// flipped: positive = a cost, found extra negative) and live uses on dresses
+// that were later deleted.
+api['GET /api/stock/writeoffs'] = async (req, res, user, url) => {
+  if (!need(user, res, 'finance', 'view')) return;
+  const month = url.searchParams.get('month');
+  if (month && !/^\d{4}-\d{2}$/.test(month)) return send(res, 400, { error: 'month is YYYY-MM' });
+  const rows = await db.prepare(`SELECT m.id move_id, i.name item, i.variant, i.unit, -m.qty qty, -m.value value, m.reason, m.note, m.date,
+      u.name by_name, CASE WHEN m.kind='adjust' THEN 'adjust' ELSE 'removed_dress' END kind
+    FROM stock_moves m JOIN stock_items i ON i.id=m.item_id LEFT JOIN users u ON u.id=m.created_by
+    WHERE m.undone_by_move IS NULL AND (m.kind='adjust' OR (m.kind='use' AND m.dress_id IS NULL))
+      ${month ? 'AND substr(m.date,1,7)=?' : ''}
+    ORDER BY m.date DESC, m.id DESC`).all(...(month ? [month] : []));
+  for (const r of rows) { r.qty = q3(r.qty); r.value = cents(r.value); }
+  send(res, 200, { rows, total: cents(rows.reduce((s, r) => s + r.value, 0)) });
+};
+// The stock part of the books (GET /api/books): what went on the shelf, off
+// it and what is still there, from the live moves.
+async function stockBooks() {
+  const r = await db.prepare(`SELECT
+      COALESCE(SUM(CASE WHEN kind='opening' THEN value END),0) opening,
+      COALESCE(SUM(CASE WHEN kind='in' THEN value END),0) bought,
+      COALESCE(-SUM(CASE WHEN kind='use' THEN value END),0) used,
+      COALESCE(-SUM(CASE WHEN kind='use' AND dress_id IS NOT NULL THEN value END),0) used_on_dresses,
+      COALESCE(-SUM(CASE WHEN kind='use' AND dress_id IS NULL THEN value END),0) used_on_removed,
+      COALESCE(-SUM(CASE WHEN kind='adjust' THEN value END),0) written_off
+    FROM stock_moves WHERE ${LIVE}`).get();
+  const onHand = (await db.prepare('SELECT COALESCE(SUM(value),0) v FROM stock_items').get()).v;
+  const out = {};
+  for (const k of Object.keys(r)) out[k] = cents(r[k]);
+  out.on_hand = cents(onHand);
+  return out;
+}
+// ---- purchase lines that go "To stock" ----
+// A line as sent: the old shape {dress_id?, item?, amount} or
+// {to:'stock', stock_item_id, qty, unit_price, item?}. Checked before anything
+// is written; the stock item itself is read again inside the transaction.
+async function purchaseLineAsked(li) {
+  if (!li || li.to !== 'stock') return { dress: true, dress_id: li && li.dress_id ? li.dress_id : null, item: (li && li.item) || null, amount: cents(li && li.amount) };
+  const sid = stockId(li.stock_item_id);
+  const it = sid ? await readItem(db, sid) : null;
+  if (!it) return { error: 'Pick the stock material for every "To stock" line' };
+  if (!it.active) return { error: `${it.name} is archived — it cannot be bought into stock` };
+  const qq = stockQty(li.qty, it.unit);
+  if (qq.error) return { error: `${it.name}: ${qq.error}` };
+  // What was PAID is the truth when it is sent (`amount`): 7 m for 1,000 is
+  // 1,000.00, and the price per unit is 1,000 / 7 kept unrounded on the line
+  // and the 'in' move. Only a price sent alone makes the amount qty × price.
+  // The amount is what vendor spend, the payer's float and the books read.
+  let p, amount;
+  if (li.amount !== undefined && li.amount !== null && li.amount !== '') {
+    const a = numIn(li.amount);
+    if (!Number.isFinite(a) || a < 0 || a > STOCK_MAX_AMOUNT) return { error: `${it.name}: what was paid is a number, zero or more` };
+    amount = cents(a);
+    p = amount / qq.q;
+  } else {
+    p = stockPrice(li.unit_price);
+    if (p == null) return { error: `${it.name}: the price per ${it.unit} is a number, zero or more` };
+    amount = cents(qq.q * p);
+    if (!Number.isFinite(amount) || amount > STOCK_MAX_AMOUNT) return { error: `${it.name}: that comes to too much — check the quantity and price` };
+  }
+  const label = typeof li.item === 'string' && li.item.trim() ? li.item.trim().slice(0, 200) : null;
+  return { stock: true, stock_item_id: it.id, qty: qq.q, unit_price: p, amount, item: label || (it.variant ? `${it.name} · ${it.variant}` : it.name) };
+}
+// Write one stock line and its 'in' move (inside the caller's transaction).
+async function writeStockLine(tx, invoiceId, l, date, user, lineId = null) {
+  const item = await readItem(tx, l.stock_item_id);
+  if (!item || !item.active) throw new StockErr(400, { error: 'That stock material is gone or archived' });
+  let id = lineId;
+  if (id) await tx.prepare('UPDATE purchase_lines SET dress_id=NULL, item=?, amount=?, stock_item_id=?, qty=?, unit_price=? WHERE id=?').run(l.item, l.amount, l.stock_item_id, l.qty, l.unit_price, id);
+  else id = (await tx.prepare('INSERT INTO purchase_lines (invoice_id,dress_id,item,amount,stock_item_id,qty,unit_price) VALUES (?,?,?,?,?,?,?)').run(invoiceId, null, l.item, l.amount, l.stock_item_id, l.qty, l.unit_price)).lastInsertRowid;
+  const m = await stockMove(tx, item, { kind: 'in', qty: l.qty, value: l.amount, unit_cost: l.unit_price, purchase_line_id: id, date }, user);
+  await tx.prepare('UPDATE purchase_lines SET stock_move_id=? WHERE id=?').run(m.move_id, id);
+  return id;
+}
+// Take a stock line's 'in' back off the shelf (editing or deleting the line).
+// Refused when some of it may already have been used (section above).
+async function unstockLine(tx, line, user) {
+  if (!line.stock_move_id) return;
+  const m = await tx.prepare('SELECT * FROM stock_moves WHERE id=?').get(line.stock_move_id);
+  if (!m || m.undone_by_move) return;
+  try { await reverseMove(tx, m.id, user, 'purchase line changed', { force: true }); }
+  catch (e) {
+    if (e instanceof StockErr && e.code === 409) throw new StockErr(409, { error: 'Some of this stock has been used since — fix the count instead of changing the purchase' });
+    throw e;
+  }
+}
+const invoiceDay = (d) => (isDay(d) ? String(d) : studioNow().date);
 
 // ================= SALARY DISBURSEMENTS (admin sends, staff confirms) =================
 api['GET /api/salary-payments'] = async (req, res, user, url) => {
-  if (!requireStaffish(user, res)) return;
-  const uid = user.role === 'admin' ? url.searchParams.get('user_id') : user.id; // non-admin: own only
+  // Payroll reads everybody's (or one person's); an employee only her own.
+  const all = can(user, 'payroll', 'view');
+  if (!all && !requireEmployee(user, res)) return;
+  const uid = all ? url.searchParams.get('user_id') : user.id;
   const q = uid ? 'SELECT s.*,u.name user_name FROM salary_payments s JOIN users u ON u.id=s.user_id WHERE s.user_id=? ORDER BY s.created_at DESC'
     : 'SELECT s.*,u.name user_name FROM salary_payments s JOIN users u ON u.id=s.user_id ORDER BY s.created_at DESC';
   send(res, 200, uid ? await db.prepare(q).all(uid) : await db.prepare(q).all());
@@ -2312,7 +3906,7 @@ async function addSalaryCost(payId, userId, month, amount) {
     .run('Salaries', amount || 0, date, `${(who && who.name) || 'Staff'}${m ? ' · ' + m : ''} salary`, payId);
 }
 api['POST /api/salary-payments'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'payroll', 'edit')) return;
   const b = await readBody(req);
   if (!b.user_id) return send(res, 400, { error: 'staff required' });
   // one shape for a month, always — a month written the other way round is
@@ -2350,18 +3944,20 @@ api['POST /api/salary-payments'] = async (req, res, user) => {
   });
   send(res, 200, { id: r.lastInsertRowid });
 };
-// staff (owner) confirms receipt; admin may also confirm
+// The employee confirms her own receipt; payroll Approve may confirm it for her.
 api['PUT /api/salary-payments/:id/confirm'] = async (req, res, user, url, params) => {
-  if (!requireStaffish(user, res)) return;
+  const signs = can(user, 'payroll', 'approve');
+  if (!signs && !requireEmployee(user, res)) return;
   const p = await db.prepare('SELECT * FROM salary_payments WHERE id=?').get(params.id);
   if (!p) return send(res, 404, { error: 'not found' });
-  if (user.role !== 'admin' && p.user_id !== user.id) return send(res, 403, { error: 'forbidden' });
+  if (!signs && p.user_id !== user.id) return send(res, 403, { error: 'forbidden' });
   await db.prepare("UPDATE salary_payments SET status='confirmed', confirmed_at=datetime('now') WHERE id=?").run(params.id);
-  if (user.role !== 'admin') await notifyRoles('admin', { type: 'salary', title: `${user.name} confirmed salary receipt ✅`, body: money0(p.amount), link_page: 'staff', actor_name: user.name }, user.id);
+  if (!signs) await notifyRoles('admin', { type: 'salary', title: `${user.name} confirmed salary receipt ✅`, body: money0(p.amount), link_page: 'staff', actor_name: user.name }, user.id);
   send(res, 200, { ok: true });
 };
+// Undoing a salary already sent (and the cost it wrote): payroll in full.
 api['DELETE /api/salary-payments/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'payroll', 'full')) return;
   await db.prepare('DELETE FROM salary_payments WHERE id=?').run(params.id);
   // the cost it wrote goes with it — a wage that was never paid is not a cost
   await db.prepare('DELETE FROM expenses WHERE salary_payment_id=?').run(params.id);
@@ -2381,7 +3977,7 @@ api['DELETE /api/salary-payments/:id'] = async (req, res, user, url, params) => 
 // course fee, whether or not it has been paid for yet, less the same costs. The
 // two answer different questions and are never mixed into one number.
 api['GET /api/books'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'finance', 'view')) return;
   const m = (d) => String(d || '').slice(0, 7);
   const bucket = {};
   const at = (k) => (bucket[k] = bucket[k] || { dresses: 0, courses: 0, materials: 0, studio: 0 });
@@ -2392,6 +3988,33 @@ api['GET /api/books'] = async (req, res, user) => {
   add(await db.prepare(`SELECT COALESCE(i.invoice_date,i.created_at) d,
     (SELECT COALESCE(SUM(amount),0) FROM purchase_lines WHERE invoice_id=i.id) v FROM purchase_invoices i`).all(), 'materials');
   add(await db.prepare('SELECT amount v, COALESCE(date,created_at) d FROM expenses').all(), 'studio');
+  // the part of each month's materials that went on the shelf (information
+  // only: it is already inside `materials`, the cash that went out)
+  const stockIn = {};
+  for (const r of await db.prepare(`SELECT COALESCE(i.invoice_date,i.created_at) d, l.amount v FROM purchase_lines l
+    JOIN purchase_invoices i ON i.id=l.invoice_id WHERE l.stock_item_id IS NOT NULL`).all()) {
+    const k = m(r.d); if (/^\d{4}-\d{2}$/.test(k)) stockIn[k] = (stockIn[k] || 0) + (Number(r.v) || 0);
+  }
+
+  // Stock, month by month, on the day of each live move (information beside
+  // the cash: no money moves when stock is used or written off):
+  //   stock_used       what was taken onto dresses that month, at the average
+  //                    cost stored on each use — what a dress really cost in
+  //                    materials, opening-count stock included;
+  //   stock_written_off what count fixes took away (found extra comes off it)
+  //                    plus uses on dresses since deleted — a studio cost.
+  // The Finance card works out the dress materials from these: cash for
+  // materials − what went on the shelf + what came off it onto dresses.
+  const stockUsed = {}, stockOff = {};
+  for (const r of await db.prepare(`SELECT date d, kind, dress_id, value v FROM stock_moves
+    WHERE ${LIVE} AND (kind='adjust' OR kind='use')`).all()) {
+    const k = m(r.d); if (!/^\d{4}-\d{2}$/.test(k)) continue;
+    at(k);
+    const v = -(Number(r.v) || 0);
+    if (r.kind === 'use' && r.dress_id) stockUsed[k] = (stockUsed[k] || 0) + v;
+    else stockOff[k] = (stockOff[k] || 0) + v;
+  }
+  for (const k of Object.keys(stockIn)) at(k);
 
   const shape = (b) => {
     const income = b.dresses + b.courses;
@@ -2400,7 +4023,10 @@ api['GET /api/books'] = async (req, res, user) => {
   };
   const months = Object.keys(bucket).sort().reverse();
   const by = {};
-  for (const k of months) by[k] = shape(bucket[k]);
+  for (const k of months) by[k] = { ...shape(bucket[k]), stock_in: cents(stockIn[k] || 0), stock_used: cents(stockUsed[k] || 0), stock_written_off: cents(stockOff[k] || 0) };
+  const stockInAll = months.reduce((a, k) => a + (stockIn[k] || 0), 0);
+  const stockUsedAll = months.reduce((a, k) => a + (stockUsed[k] || 0), 0);
+  const stockOffAll = months.reduce((a, k) => a + (stockOff[k] || 0), 0);
   const sum = months.reduce((a, k) => {
     for (const f of ['dresses', 'courses', 'materials', 'studio']) a[f] += bucket[k][f];
     return a;
@@ -2419,14 +4045,24 @@ api['GET /api/books'] = async (req, res, user) => {
   const courseFees = courseRows.reduce((a, r) => a + r.fee, 0);
   const dueCourses = courseRows.reduce((a, r) => a + Math.max(0, r.fee - r.paid), 0);
   const worthIncome = dressValue + courseFees;
-  const worthCost = sum.materials + sum.studio;
+  // What everything is worth counts material when it is USED, not when it is
+  // bought into stock: the cash for a stock buy (inside sum.materials) comes
+  // out, and what was taken onto dresses goes in. Stock written off and stock
+  // used on dresses since deleted are studio costs. What is still on the shelf
+  // is in neither — it is worth.stock.on_hand. With no stock at all every
+  // figure is exactly what it was before.
+  const st = await stockBooks();
+  const worthMaterials = sum.materials - stockInAll + st.used_on_dresses;
+  const worthStudio = sum.studio + st.written_off + st.used_on_removed;
+  const worthCost = worthMaterials + worthStudio;
 
   send(res, 200, {
-    months, by, all: shape(sum),
+    months, by, all: { ...shape(sum), stock_in: cents(stockInAll), stock_used: cents(stockUsedAll), stock_written_off: cents(stockOffAll) },
     worth: {
       dresses: dressValue, courses: courseFees, dueDresses, dueCourses,
-      income: worthIncome, materials: sum.materials, studio: sum.studio, cost: worthCost,
+      income: worthIncome, materials: worthMaterials, studio: worthStudio, cost: worthCost,
       net: worthIncome - worthCost, margin: worthIncome ? (worthIncome - worthCost) / worthIncome : 0,
+      stock: { opening: st.opening, bought: st.bought, used: st.used, used_on_dresses: st.used_on_dresses, used_on_removed: st.used_on_removed, written_off: st.written_off, on_hand: st.on_hand },
     },
   });
 };
@@ -2450,28 +4086,35 @@ async function vendorIdForShop(shop) {
   return v ? v.id : null;
 }
 
+/* The supplier register is part of purchases, but it has always been the
+   owner's alone — a manager buys materials without running the suppliers — so
+   it sits above Edit. What the studio spends with a supplier on its own costs
+   is finance's, and is left out for anybody who cannot read finance. */
 api['GET /api/vendors'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'purchases', 'approve')) return;
+  const costs = can(user, 'finance', 'view');
   const rows = await db.prepare('SELECT * FROM vendors ORDER BY name').all();
   for (const v of rows) {
     v.purchases_total = await vendorPurchases(v.id, v.name);
-    v.expenses_total = (await db.prepare('SELECT COALESCE(SUM(amount),0) s FROM expenses WHERE vendor_id=?').get(v.id)).s;
+    v.expenses_total = costs ? (await db.prepare('SELECT COALESCE(SUM(amount),0) s FROM expenses WHERE vendor_id=?').get(v.id)).s : 0;
     v.total = v.purchases_total + v.expenses_total;
   }
   send(res, 200, rows);
 };
 // Full per-vendor report: every material invoice + every expense from that vendor, with totals.
 api['GET /api/vendors/:id/report'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'purchases', 'approve')) return;
   const vendor = await db.prepare('SELECT * FROM vendors WHERE id=?').get(params.id);
   if (!vendor) return send(res, 404, { error: 'not found' });
   const purchases = await db.prepare(`SELECT pi.* FROM purchase_invoices pi WHERE ${VENDOR_MATCH}
     ORDER BY COALESCE(pi.invoice_date,pi.created_at) DESC, pi.id DESC`).all(vendor.id, vendor.name || '\u0000');
   for (const inv of purchases) {
-    inv.lines = await db.prepare('SELECT l.*, (SELECT customer_name FROM dresses WHERE id=l.dress_id) dress_name FROM purchase_lines l WHERE l.invoice_id=?').all(inv.id);
+    inv.lines = dressLabels(user, await db.prepare(`SELECT l.*, (SELECT customer_name FROM dresses WHERE id=l.dress_id) dress_name, si.name stock_item_name, si.variant stock_item_variant, si.unit FROM purchase_lines l LEFT JOIN stock_items si ON si.id=l.stock_item_id WHERE l.invoice_id=?`).all(inv.id));
     inv.total = inv.lines.reduce((a, x) => a + (x.amount || 0), 0);
   }
-  const expenses = await db.prepare('SELECT * FROM expenses WHERE vendor_id=? ORDER BY COALESCE(date,created_at) DESC, id DESC').all(params.id);
+  // the studio's own costs with this supplier are finance's (see GET /api/vendors)
+  const expenses = can(user, 'finance', 'view')
+    ? await db.prepare('SELECT * FROM expenses WHERE vendor_id=? ORDER BY COALESCE(date,created_at) DESC, id DESC').all(params.id) : [];
   const pTotal = purchases.reduce((a, p) => a + p.total, 0);
   const eTotal = expenses.reduce((a, e) => a + (e.amount || 0), 0);
   send(res, 200, { vendor, purchases, expenses, totals: { purchases: pTotal, expenses: eTotal, grand: pTotal + eTotal } });
@@ -2479,7 +4122,7 @@ api['GET /api/vendors/:id/report'] = async (req, res, user, url, params) => {
 // Shops typed onto invoices that are not suppliers yet. They hold real spending
 // that shows on no vendor, so the Suppliers screen offers them for adding.
 api['GET /api/vendors/unlinked-shops'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'purchases', 'approve')) return;
   send(res, 200, await db.prepare(`SELECT TRIM(pi.shop) shop, COALESCE(SUM(l.amount),0) total, COUNT(DISTINCT pi.id) invoices
     FROM purchase_invoices pi LEFT JOIN purchase_lines l ON l.invoice_id = pi.id
     WHERE pi.vendor_id IS NULL AND TRIM(COALESCE(pi.shop,'')) <> ''
@@ -2491,7 +4134,7 @@ api['GET /api/vendors/unlinked-shops'] = async (req, res, user) => {
    vendor, and its spending is on that vendor's report from then on. The typed
    name on the invoice is left as it was written — it is what the paper says. */
 api['POST /api/vendors/link-shop'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'purchases', 'full')) return;
   const b = await readBody(req);
   const shop = String(b.shop || '').trim();
   const vendorId = Number(b.vendor_id);
@@ -2503,7 +4146,7 @@ api['POST /api/vendors/link-shop'] = async (req, res, user) => {
 };
 
 api['POST /api/vendors'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'purchases', 'full')) return;
   const b = await readBody(req);
   if (!b.name) return send(res, 400, { error: 'name required' });
   const r = await db.prepare('INSERT INTO vendors (name,phone,email,address,specialty,note) VALUES (?,?,?,?,?,?)')
@@ -2511,7 +4154,7 @@ api['POST /api/vendors'] = async (req, res, user) => {
   send(res, 200, { id: r.lastInsertRowid });
 };
 api['PUT /api/vendors/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'purchases', 'full')) return;
   const b = await readBody(req);
   const c = await db.prepare('SELECT * FROM vendors WHERE id=?').get(params.id);
   if (!c) return send(res, 404, { error: 'not found' });
@@ -2520,17 +4163,17 @@ api['PUT /api/vendors/:id'] = async (req, res, user, url, params) => {
     b.specialty ?? c.specialty, b.note ?? c.note, params.id);
   send(res, 200, { ok: true });
 };
-api['DELETE /api/vendors/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM vendors WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/vendors/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'purchases', 'full')) return; await db.prepare('DELETE FROM vendors WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 
-api['GET /api/expense-types'] = async (req, res, user) => { if (!requireAdmin(user, res)) return; send(res, 200, await db.prepare('SELECT * FROM expense_types ORDER BY name').all()); };
+api['GET /api/expense-types'] = async (req, res, user) => { if (!need(user, res, 'finance', 'view')) return; send(res, 200, await db.prepare('SELECT * FROM expense_types ORDER BY name').all()); };
 api['POST /api/expense-types'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'finance', 'edit')) return;
   const b = await readBody(req);
   if (!b.name) return send(res, 400, { error: 'name required' });
   const r = await db.prepare('INSERT INTO expense_types (name) VALUES (?)').run(b.name);
   send(res, 200, { id: r.lastInsertRowid });
 };
-api['DELETE /api/expense-types/:id'] = async (req, res, user, url, params) => { if (!requireAdmin(user, res)) return; await db.prepare('DELETE FROM expense_types WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
+api['DELETE /api/expense-types/:id'] = async (req, res, user, url, params) => { if (!need(user, res, 'finance', 'full')) return; await db.prepare('DELETE FROM expense_types WHERE id=?').run(params.id); send(res, 200, { ok: true }); };
 
 // ================= FLOATS (عهدة) =================
 // Cash handed to somebody to keep at the studio and spend from. What she still
@@ -2550,7 +4193,7 @@ async function floatFor(userId) {
 
 /* Everyone currently holding a float, and everyone who could be given one */
 api['GET /api/floats'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'finance', 'view')) return;
   const staff = await db.prepare("SELECT id,name,role,job_title FROM users WHERE role IN ('staff','manager','admin') ORDER BY name").all();
   const held = await db.prepare('SELECT DISTINCT user_id FROM float_moves').all();
   const ids = new Set(held.map((r) => r.user_id));
@@ -2566,27 +4209,38 @@ api['GET /api/floats'] = async (req, res, user) => {
 /* One person's float: the cash movements and everything spent out of it, as one
    list in date order — which is how somebody checks a float against the money
    actually in the drawer. */
-/* The admin, or the person holding it. Somebody carrying the studio's cash
-   should be able to see what she is carrying without having to ask. */
+/* Whoever reads finance, or the person holding it. Somebody carrying the
+   studio's cash should be able to see what she is carrying without having to ask. */
 api['GET /api/floats/:id'] = async (req, res, user, url, params) => {
   if (!requireAuth(user, res)) return;
-  if (user.role !== 'admin' && user.id !== Number(params.id)) return send(res, 403, { error: 'forbidden' });
+  if (!can(user, 'finance', 'view') && user.id !== Number(params.id)) return send(res, 403, { error: 'forbidden' });
   const id = Number(params.id);
   const who = await db.prepare('SELECT id,name,role,job_title FROM users WHERE id=?').get(id);
   if (!who) return send(res, 404, {});
   const moves = await db.prepare('SELECT * FROM float_moves WHERE user_id=? ORDER BY date DESC, id DESC').all(id);
+  // a seamstress settling her float sees which dress, by number — never whose
+  // it is (see dressLabels)
+  const dressName = seesClients(user) ? 'd.customer_name' : "'Dress #' || d.id";
   const costs = await db.prepare(`SELECT e.*, (SELECT name FROM vendors WHERE id=e.vendor_id) vendor_name
     FROM expenses e WHERE e.paid_by=? ORDER BY e.date DESC, e.id DESC`).all(id);
   const invoices = await db.prepare(`SELECT i.*, (SELECT SUM(amount) FROM purchase_lines WHERE invoice_id=i.id) total,
     (SELECT name FROM vendors WHERE id=i.vendor_id) vendor_name,
-    (SELECT GROUP_CONCAT(DISTINCT d.customer_name) FROM purchase_lines l
+    (SELECT GROUP_CONCAT(DISTINCT ${dressName}) FROM purchase_lines l
        JOIN dresses d ON d.id = l.dress_id WHERE l.invoice_id = i.id) dress_names
     FROM purchase_invoices i WHERE i.paid_by=? ORDER BY i.invoice_date DESC, i.id DESC`).all(id);
   const when = (d) => String(d || '').slice(0, 10);
+  // which dress each of her costs went on (named as her dress list names it)
+  const shareOf = {};
+  if (costs.length) {
+    const sh = await db.prepare(`SELECT s.expense_id, s.dress_id, s.amount, d.customer_name, d.delivery_date FROM expense_dresses s
+      JOIN expenses e ON e.id=s.expense_id LEFT JOIN dresses d ON d.id=s.dress_id WHERE e.paid_by=? ORDER BY s.id`).all(id);
+    for (const x of sh) (shareOf[x.expense_id] = shareOf[x.expense_id] || []).push({ dress_id: x.dress_id, amount: x.amount, label: dressTag(user, { id: x.dress_id, customer_name: x.customer_name, delivery_date: x.delivery_date }) });
+  }
   const entries = [
     ...moves.map((m) => ({ kind: m.kind === 'out' ? 'back' : 'handed', id: m.id, amount: m.amount, date: when(m.date || m.created_at), note: m.note })),
     ...costs.map((e) => ({ kind: 'cost', id: e.id, amount: e.amount, date: when(e.date || e.created_at),
       note: [e.type, e.vendor_name, e.note].filter(Boolean).join(' · '), image: e.image,
+      dresses: shareOf[e.id] || [],
       // hers to take back only while it is still the day she wrote it down
       mine: e.recorded_by === id && e.paid_by === id,
       can_remove: e.recorded_by === id && e.paid_by === id
@@ -2596,13 +4250,17 @@ api['GET /api/floats/:id'] = async (req, res, user, url, params) => {
     ...invoices.map((i) => ({ kind: 'invoice', id: i.id, amount: i.total || 0, date: when(i.invoice_date || i.created_at), image: i.image,
       note: [i.dress_names ? '👗 ' + i.dress_names : null, i.vendor_name || i.shop, i.note].filter(Boolean).join(' · ') })),
   ].sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id);
+  // The two lists below are for settling a float. Anyone signed in, a
+  // visitor who just signed up included, may ask for her own page, so they go
+  // only to someone who has really been handed cash (or keeps the books).
+  const holds = can(user, 'finance', 'view') || moves.length > 0;
   // the headings a cost can be filed under, so she can settle hers without
   // being able to read or change the list itself
-  const types = (await db.prepare('SELECT name FROM expense_types ORDER BY name').all()).map((t) => t.name);
+  const types = holds ? (await db.prepare('SELECT name FROM expense_types ORDER BY name').all()).map((t) => t.name) : [];
   // and the suppliers the studio deals with, so she can name the shop she
   // bought from instead of writing it out — names only, nothing of what the
   // studio spends with them
-  const vendors = await db.prepare('SELECT id,name FROM vendors ORDER BY name').all();
+  const vendors = holds ? await db.prepare('SELECT id,name FROM vendors ORDER BY name').all() : [];
   send(res, 200, { user: who, ...(await floatFor(id)), entries, types, vendors, can_spend: user.id === id });
 };
 
@@ -2630,8 +4288,22 @@ api['POST /api/floats/spend'] = async (req, res, user) => {
     if (!v) return send(res, 400, { error: 'That supplier is not on the studio\'s list' });
     vendorId = v.id;
   }
-  const r = await db.prepare('INSERT INTO expenses (vendor_id,type,amount,date,note,image,paid_by,recorded_by) VALUES (?,?,?,?,?,?,?,?)')
-    .run(vendorId, type, amount, date, b.note || null, img, user.id, user.id);
+  // which dress it was for, if any: she names dresses she can see in the book
+  const asked = sharesAsked(b, amount);
+  let shares = null;
+  if (asked) {
+    if (asked.length && !can(user, 'dresses', 'view')) return send(res, 403, { error: 'Putting a cost on a dress needs the Dresses app' });
+    if (asked.length && isWage({ type })) return send(res, 400, { error: WAGE_ON_DRESS });
+    const c = await cleanShares(asked, amount);
+    if (c.error) return send(res, 400, { error: c.error });
+    shares = c.shares;
+  }
+  const r = await db.transaction(async (tx) => {
+    const ins = await tx.prepare('INSERT INTO expenses (vendor_id,type,amount,date,note,image,paid_by,recorded_by) VALUES (?,?,?,?,?,?,?,?)')
+      .run(vendorId, type, amount, date, b.note || null, img, user.id, user.id);
+    if (shares) await writeShares(tx, ins.lastInsertRowid, shares, user.id);
+    return ins;
+  });
   const after = await floatFor(user.id);
   await notifyRoles('admin', {
     type: 'float',
@@ -2651,11 +4323,12 @@ api['DELETE /api/floats/spend/:id'] = async (req, res, user, url, params) => {
   if (String(e.created_at || '').slice(0, 10) !== new Date().toISOString().slice(0, 10)) {
     return send(res, 400, { error: 'This was written down before today — ask Dalia to take it off.' });
   }
+  await db.prepare('DELETE FROM expense_dresses WHERE expense_id=?').run(params.id);
   await db.prepare('DELETE FROM expenses WHERE id=?').run(params.id);
   send(res, 200, { ok: true, balance: (await floatFor(user.id)).balance });
 };
 api['POST /api/floats'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'finance', 'edit')) return;
   const b = await readBody(req);
   const uid = Number(b.user_id);
   const amount = Number(b.amount);
@@ -2673,7 +4346,7 @@ api['POST /api/floats'] = async (req, res, user) => {
 };
 
 api['PUT /api/floats/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'finance', 'edit')) return;
   const b = await readBody(req);
   const c = await db.prepare('SELECT * FROM float_moves WHERE id=?').get(params.id);
   if (!c) return send(res, 404, {});
@@ -2685,29 +4358,64 @@ api['PUT /api/floats/:id'] = async (req, res, user, url, params) => {
 };
 
 api['DELETE /api/floats/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'finance', 'full')) return;
   await db.prepare('DELETE FROM float_moves WHERE id=?').run(params.id);
   send(res, 200, { ok: true });
 };
 
 api['GET /api/expenses'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
-  send(res, 200, await db.prepare(`SELECT e.*, (SELECT name FROM vendors WHERE id=e.vendor_id) vendor_name,
-    (SELECT name FROM users WHERE id=e.paid_by) paid_by_name FROM expenses e ORDER BY date DESC, e.id DESC`).all());
+  if (!need(user, res, 'finance', 'view')) return;
+  const rows = await db.prepare(`SELECT e.*, (SELECT name FROM vendors WHERE id=e.vendor_id) vendor_name,
+    (SELECT name FROM users WHERE id=e.paid_by) paid_by_name FROM expenses e ORDER BY date DESC, e.id DESC`).all();
+  // which dresses each cost is on, and how much of it that is, so the form can
+  // show and change it and "＋ Add" on a dress can offer what is left
+  const shareRows = await db.prepare('SELECT expense_id, dress_id, amount FROM expense_dresses ORDER BY id').all();
+  const sharesOf = {};
+  for (const s of shareRows) (sharesOf[s.expense_id] = sharesOf[s.expense_id] || []).push({ dress_id: s.dress_id, amount: s.amount });
+  for (const r of rows) {
+    r.dress_shares = sharesOf[r.id] || [];
+    r.dress_assigned = cents(r.dress_shares.reduce((a, s) => a + (Number(s.amount) || 0), 0));
+  }
+  if (can(user, 'payroll', 'view')) return send(res, 200, rows);
+  // Each wage is a cost here, named after the person it paid. Whoever may not
+  // see others' salaries gets one 'Salaries' line per date instead (each is
+  // dated to its month), so the totals still add up but no one's pay is shown.
+  const out = [], wages = {};
+  for (const r of rows) {
+    if (!r.salary_payment_id) { out.push(r); continue; }
+    const w = wages[r.date];
+    if (w) { w.amount += Number(r.amount) || 0; continue; }
+    const line = { id: null, type: r.type, amount: Number(r.amount) || 0, date: r.date, created_at: r.created_at, note: 'Salaries', vendor_id: null, vendor_name: null, paid_by: null, paid_by_name: null, image: null, salaries_total: true, dress_shares: [], dress_assigned: 0 };
+    wages[r.date] = line; out.push(line);
+  }
+  send(res, 200, out);
 };
 api['POST /api/expenses'] = async (req, res, user) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'finance', 'edit')) return;
   const b = await readBody(req);
   if (!b.amount) return send(res, 400, { error: 'amount required' });
+  // optionally for a dress (the whole amount) or split over several
+  const asked = sharesAsked(b, Number(b.amount));
+  let shares = null;
+  if (asked) {
+    if (asked.length && isWage({ type: b.type })) return send(res, 400, { error: WAGE_ON_DRESS });
+    const c = await cleanShares(asked, Number(b.amount));
+    if (c.error) return send(res, 400, { error: c.error });
+    shares = c.shares;
+  }
   const img = await maybeImage(b.image);
-  const r = await db.prepare('INSERT INTO expenses (vendor_id,type,amount,date,note,image,paid_by) VALUES (?,?,?,?,?,?,?)').run(b.vendor_id || null, b.type || null, b.amount, b.date || null, b.note || null, img, b.paid_by || null);
-  send(res, 200, { id: r.lastInsertRowid });
+  const id = await db.transaction(async (tx) => {
+    const r = await tx.prepare('INSERT INTO expenses (vendor_id,type,amount,date,note,image,paid_by) VALUES (?,?,?,?,?,?,?)').run(b.vendor_id || null, b.type || null, b.amount, b.date || null, b.note || null, img, b.paid_by || null);
+    if (shares) await writeShares(tx, r.lastInsertRowid, shares, user.id);
+    return r.lastInsertRowid;
+  });
+  send(res, 200, { id });
 };
 /* Putting a cost right — a figure typed wrong, the wrong heading, the wrong
    float. A wage's cost is not editable here: it is the wage, and it changes on
    the salary record or not at all. */
 api['PUT /api/expenses/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'finance', 'edit')) return;
   const cur = await db.prepare('SELECT * FROM expenses WHERE id=?').get(params.id);
   if (!cur) return send(res, 404, { error: 'not found' });
   if (cur.salary_payment_id) return send(res, 400, { error: 'This is a salary that was sent. Change it on the staff member\'s salary record.' });
@@ -2715,20 +4423,42 @@ api['PUT /api/expenses/:id'] = async (req, res, user, url, params) => {
   const img = (b.image && String(b.image).startsWith('data:')) ? await maybeImage(b.image) : (b.image ?? cur.image);
   const amount = b.amount === undefined || b.amount === null || b.amount === '' ? cur.amount : Number(b.amount);
   if (!(amount > 0)) return send(res, 400, { error: 'amount required' });
-  await db.prepare('UPDATE expenses SET vendor_id=?, type=?, amount=?, date=?, note=?, image=?, paid_by=? WHERE id=?')
-    .run(b.vendor_id === undefined ? cur.vendor_id : (b.vendor_id || null),
-      b.type === undefined ? cur.type : (b.type || null), amount,
-      b.date === undefined ? cur.date : (b.date || null),
-      b.note === undefined ? cur.note : (b.note || null), img,
-      b.paid_by === undefined ? cur.paid_by : (b.paid_by || null), params.id);
+  // The dress shares may come with the edit (set together, so a smaller
+  // amount and smaller shares can be saved in one go). Otherwise the ones
+  // already there stay, and the cost may not drop below what they add up to:
+  // a dress would be charged for money that was never spent.
+  let shares = null;
+  // renamed to the Salaries heading, it becomes a wage and may sit on no dress
+  const wage = isWage({ type: b.type === undefined ? cur.type : b.type });
+  if (Array.isArray(b.shares)) {
+    if (wage && b.shares.length) return send(res, 400, { error: WAGE_ON_DRESS });
+    const c = await cleanShares(b.shares, amount);
+    if (c.error) return send(res, 400, { error: c.error });
+    shares = c.shares;
+  } else {
+    const onDresses = cents((await db.prepare('SELECT COALESCE(SUM(amount),0) t FROM expense_dresses WHERE expense_id=?').get(cur.id)).t);
+    if (wage && onDresses > 0) return send(res, 400, { error: 'This cost is on dresses, and a salary never is — take it off the dresses first, then call it Salaries.' });
+    if (amount < onDresses - 0.001) return send(res, 400, { error: `${money0(onDresses)} of this cost is on dresses — lower their shares first, then the amount.` });
+  }
+  await db.transaction(async (tx) => {
+    await tx.prepare('UPDATE expenses SET vendor_id=?, type=?, amount=?, date=?, note=?, image=?, paid_by=? WHERE id=?')
+      .run(b.vendor_id === undefined ? cur.vendor_id : (b.vendor_id || null),
+        b.type === undefined ? cur.type : (b.type || null), amount,
+        b.date === undefined ? cur.date : (b.date || null),
+        b.note === undefined ? cur.note : (b.note || null), img,
+        b.paid_by === undefined ? cur.paid_by : (b.paid_by || null), params.id);
+    if (shares) await writeShares(tx, cur.id, shares, user.id);
+  });
   send(res, 200, { ok: true });
 };
 api['DELETE /api/expenses/:id'] = async (req, res, user, url, params) => {
-  if (!requireAdmin(user, res)) return;
+  if (!need(user, res, 'finance', 'full')) return;
   // a wage's cost is the wage: taking it off here alone would leave the salary
   // record saying it was paid and the books saying it never cost anything
   const e = await db.prepare('SELECT salary_payment_id FROM expenses WHERE id=?').get(params.id);
   if (e && e.salary_payment_id) return send(res, 400, { error: 'This is a salary that was sent. Remove it from the staff member\'s salary record and it comes off here too.' });
+  // its shares on dresses go with it: the dresses no longer carry that cost
+  await db.prepare('DELETE FROM expense_dresses WHERE expense_id=?').run(params.id);
   await db.prepare('DELETE FROM expenses WHERE id=?').run(params.id);
   send(res, 200, { ok: true });
 };
@@ -2743,16 +4473,31 @@ async function receiveUpload(req, res, user) {
   const url = new URL(req.url, 'http://x');
   const ext = EXT_OK[String(url.searchParams.get('ext') || '').toLowerCase().replace('.', '')];
   if (!ext) return send(res, 400, { error: 'Unsupported file type' });
-  // Watch the size as it arrives rather than after: a 400 MB body should be cut
-  // off, not stored and then rejected.
+  // The studio's own people post the course videos and the dress photos and
+  // need the big limit: whoever puts media on the course pages (classroom View;
+  // staff have always uploaded videos), works on the dresses (Edit) or writes
+  // the feed. Everyone else — students, clients, visitors writing to customer
+  // service — sends photos: 25 MB each and 60 an hour is plenty, and stops
+  // anyone who signs up from filling the disk.
+  const team = can(user, 'classroom', 'view') || can(user, 'dresses', 'edit') || can(user, 'feed', 'edit');
+  const max = team ? UPLOAD_MAX : 25 * 1024 * 1024;
+  const label = team ? '400 MB' : '25 MB';
+  if (!team) {
+    const k = 'upload:user:' + user.id;
+    if (await throttled(k, 60, 60)) return send(res, 429, { error: 'Too many files in an hour. Try again later.' });
+    await throttleHit(k, 60);
+  }
+  if (Number(req.headers['content-length'] || 0) > max) { req.resume(); return send(res, 413, { error: `File is too large (${label} max)` }); }
+  // Watch the size as it arrives rather than after: a body over the limit
+  // should be cut off, not stored and then rejected.
   let size = 0, tooBig = false;
-  req.on('data', (c) => { size += c.length; if (size > UPLOAD_MAX && !tooBig) { tooBig = true; req.destroy(); } });
+  req.on('data', (c) => { size += c.length; if (size > max && !tooBig) { tooBig = true; req.destroy(); } });
   try {
     const ref = await store.saveStream(req, ext);
-    if (tooBig) { await store.remove(ref); return send(res, 413, { error: 'File is too large (400 MB max)' }); }
+    if (tooBig) { await store.remove(ref); return send(res, 413, { error: `File is too large (${label} max)` }); }
     send(res, 200, { file: ref, size });
   } catch (e) {
-    if (tooBig) return send(res, 413, { error: 'File is too large (400 MB max)' });
+    if (tooBig) return send(res, 413, { error: `File is too large (${label} max)` });
     send(res, 500, { error: 'Could not save the file' });
   }
 }
@@ -2771,9 +4516,28 @@ async function makeInvite(userId) {
   return token;
 }
 
+// A fresh invite link for someone the studio added, to send her on WhatsApp or
+// by email. Opening it lets her choose a password, so it is only ever made for
+// accounts the caller is allowed to manage, and never for an admin.
+api['POST /api/users/:id/invite-link'] = async (req, res, user, url, params) => {
+  const target = await db.prepare('SELECT id,name,email,phone,role,active,invited,rights FROM users WHERE id=?').get(params.id);
+  if (!target || !target.active) return send(res, 404, { error: 'not found' });
+  if (target.role === 'admin') return send(res, 403, { error: 'forbidden' });
+  // the link sets her password, so only someone who may manage her kind of account makes one
+  if (!canManageRole(user, target.role)) return send(res, 403, { error: 'forbidden' });
+  // ...and who holds at least every right she was given (outranks)
+  if (outranks(target, user)) return send(res, 403, { error: 'This account has more rights than you. Ask the owner.' });
+  if (!target.email) return send(res, 400, { error: 'Add an email for this person first — she signs in with it.' });
+  if (!target.invited) return send(res, 409, { error: 'She has already chosen her password. To change it, use Reset password.' });
+  const link = `${appOrigin(req)}/?invite=${await makeInvite(target.id)}`;
+  send(res, 200, { link, name: target.name, phone: target.phone, email: target.email });
+};
+
 // Give the client of a dress her own way in: link (or create) her account and mint a link.
 api['POST /api/dresses/:id/invite-client'] = async (req, res, user, url, params) => {
-  if (!requireManager(user, res)) return;
+  // The front desk's job: it takes her email and puts her name on an account,
+  // so it needs the clients flag as well as Dresses Edit (admin + manager today).
+  if (!needDressDesk(user, res)) return;
   const b = await readBody(req);
   const email = String(b.email || '').trim().toLowerCase();
   if (!email || !email.includes('@')) return send(res, 400, { error: 'Enter a valid email' });
@@ -2781,14 +4545,39 @@ api['POST /api/dresses/:id/invite-client'] = async (req, res, user, url, params)
   if (!dress) return send(res, 404, { error: 'Dress not found' });
 
   let client = await db.prepare('SELECT * FROM users WHERE lower(email)=?').get(email);
+  // Every check comes before anything is written, so a refused call leaves
+  // no new account and no changed role behind.
+  if (client && !['customer', 'visitor'].includes(client.role)) {
+    // A link sets a new password for whoever owns the email. Handing one out for a
+    // student's, an employee's or the admin's email would hand over that account.
+    return send(res, 409, { error: 'This email belongs to a studio account that is not a client. Use the client\'s own email.' });
+  }
+  // Moving a dress that already has a client to someone else hands that person
+  // its price, payments and thread: Approve, the same rule as PUT /api/dresses.
+  // Inviting its own client, or a first client for the dress, stays the desk's.
+  if (dress.customer_user_id && (!client || client.id !== dress.customer_user_id)
+      && !need(user, res, 'dresses', 'approve')) return;
+  // Anyone can sign up with an address she only typed. Until an account has
+  // shown the email is hers (an invite link or a code mailed to it), the
+  // dress is not handed to it: whoever made it may not be the client.
+  if (client && !client.invited && !client.email_verified) {
+    return send(res, 409, { error: 'An account with this email was made on the website, but it has not yet shown the email is hers. Ask the client to sign in once with a code sent to her email, then link the dress again.' });
+  }
   if (!client) {
     const id = (await db.prepare('INSERT INTO users (name,email,password_hash,role,invited) VALUES (?,?,?,?,1)')
       .run(b.name || dress.customer_name, email, hashPassword(crypto.randomBytes(9).toString('hex')), 'customer')).lastInsertRowid;
     client = await db.prepare('SELECT * FROM users WHERE id=?').get(id);
   } else if (client.role === 'visitor') {
-    await db.prepare("UPDATE users SET role='customer' WHERE id=?").run(client.id); // she is a client now
+    // she is a client now, starting from the client's preset: extras given to
+    // her as a visitor do not follow her, as with any other change of role
+    await db.prepare("UPDATE users SET role='customer', rights=NULL WHERE id=?").run(client.id);
+    if (client.rights) await db.prepare('INSERT INTO rights_log (user_id,changed_by,old_rights,new_rights) VALUES (?,?,?,NULL)').run(client.id, user.id, client.rights);
   }
   await db.prepare('UPDATE dresses SET customer_user_id=? WHERE id=?').run(client.id, dress.id);
+  // She already signs in with her own password and has shown the email is
+  // hers: the dress is simply hers now, and no link that could replace that
+  // password is made.
+  if (!client.invited) return send(res, 200, { link: null, emailed: false, has_account: true, client: { id: client.id, name: client.name, email } });
 
   const token = await makeInvite(client.id);
   const link = `${appOrigin(req)}/?invite=${token}`;
@@ -2810,34 +4599,57 @@ api['POST /api/invite/accept'] = async (req, res) => {
   const token = String(b.token || '').trim();
   const password = String(b.password || '');
   if (!token) return send(res, 400, { error: 'This link is not valid' });
-  if (password.length < 6) return send(res, 400, { error: 'Choose a password of at least 6 characters' });
+  if (password.length < 8) return send(res, 400, { error: 'Choose a password of at least 8 characters' });
   const u = await db.prepare('SELECT * FROM users WHERE invite_token=?').get(token);
   if (!u || !u.active) return send(res, 400, { error: 'This link is not valid any more' });
   if (u.invite_expires && new Date(u.invite_expires) < new Date()) return send(res, 400, { error: 'This link has expired — ask the studio for a new one' });
-  await db.prepare('UPDATE users SET password_hash=?,invited=0,invite_token=NULL,invite_expires=NULL WHERE id=?').run(hashPassword(password), u.id);
-  const sid = crypto.randomBytes(24).toString('hex');
-  await db.prepare('INSERT INTO sessions (token,user_id) VALUES (?,?)').run(sid, u.id);
+  // the link reached her at that address, so the email is proven hers
+  await db.prepare('UPDATE users SET password_hash=?,invited=0,email_verified=1,invite_token=NULL,invite_expires=NULL WHERE id=?').run(hashPassword(password), u.id);
+  await endSessions(u.id); // a new password: any older sign-in ends here
+  const cookie = await startSession(req, u.id);
   await markLogin(u.id);
-  send(res, 200, { ok: true }, { 'Set-Cookie': `sid=${sid}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax` });
+  send(res, 200, { ok: true }, { 'Set-Cookie': cookie });
 };
 // Who is this link for? Shown on the set-a-password screen.
 api['GET /api/invite/:token'] = async (req, res, user, url, params) => {
-  const u = await db.prepare('SELECT name,email,invite_expires,active FROM users WHERE invite_token=?').get(params.token);
+  const u = await db.prepare('SELECT name,email,role,invite_expires,active FROM users WHERE invite_token=?').get(params.token);
   if (!u || !u.active) return send(res, 404, { error: 'This link is not valid any more' });
   if (u.invite_expires && new Date(u.invite_expires) < new Date()) return send(res, 410, { error: 'This link has expired' });
-  send(res, 200, { name: u.name, email: u.email });
+  send(res, 200, { name: u.name, email: u.email, role: u.role });
 };
 
-// What is on offer — the only thing a visitor may read about the academy
+// What is on offer — the only thing a visitor may read about the academy.
+// Any signed-in person (access.js), as before.
 api['GET /api/public/rounds'] = async (req, res, user) => {
-  if (!requireAuth(user, res)) return;
   send(res, 200, await db.prepare("SELECT id,name,start_date,kind FROM rounds WHERE active=1 ORDER BY id DESC").all());
 };
 
 // ================= CUSTOMER SERVICE CHAT =================
 const CHAT_TOPICS = ['dress', 'course', 'general'];
 const topicWord = { dress: 'a dress', course: 'the courses', general: 'the studio' };
-const isStudio = (u) => ['admin', 'manager', 'staff'].includes(u.role);
+// The studio side of customer service: messages View reads every thread (the
+// inbox); answering as the studio takes Edit. With only Own she has her own
+// threads, as a student, a client or a visitor always had.
+const readsAllChats = (u) => can(u, 'messages', 'view');
+const answersChats = (u) => can(u, 'messages', 'edit');
+
+// Who wrote in is kept from whoever may not know her (see stripClient): a
+// client or a visitor without the clients flag, a student without academy
+// View. Colleagues asking for help stay named.
+function chatOwnerHidden(viewer, ownerRole) {
+  if (seesClients(viewer)) return false;
+  if (ownerRole === 'trainee') return !can(viewer, 'academy', 'view');
+  return ownerRole === 'customer' || ownerRole === 'visitor';
+}
+const chatOwnerLabel = (ownerRole) => (ownerRole === 'trainee' ? 'Student' : 'Client');
+// Takes the name and the account off a thread (and off her own lines in it).
+function hideChatOwner(t, messages) {
+  const owner = t.user_id;
+  t.user_name = chatOwnerLabel(t.user_role); t.user_id = null;
+  for (const m of messages || []) {
+    if (m.user_id === owner && !m.from_studio) { m.author_name = t.user_name; m.user_id = null; }
+  }
+}
 
 async function threadRow(t) {
   const last = await db.prepare('SELECT body,from_studio,created_at FROM chat_messages WHERE thread_id=? ORDER BY id DESC LIMIT 1').get(t.id);
@@ -2846,19 +4658,36 @@ async function threadRow(t) {
     last_body: last ? last.body : null, last_from_studio: last ? last.from_studio : 0 };
 }
 
-// Studio sees every thread; anyone else sees only their own.
+// Tell the studio side about a new enquiry or a client's message: everyone who
+// reads the inbox. Her name goes only to those who may know who she is.
+async function notifyChatTeam(author, o, exceptId) {
+  try {
+    const rows = await db.prepare('SELECT id,role,rights FROM users WHERE active=1').all();
+    for (const u of rows) {
+      if (u.id === exceptId || !readsAllChats(u)) continue;
+      const name = chatOwnerHidden(u, author.role) ? chatOwnerLabel(author.role) : author.name;
+      await notify(u.id, { ...o, title: o.title(name), actor_name: name });
+    }
+  } catch (e) { /* never let a notification failure break the message */ }
+}
+
+// The inbox reads every thread; anyone else sees only their own.
 api['GET /api/chats'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
-  if (isStudio(user)) {
+  if (readsAllChats(user)) {
     const rows = await db.prepare(`SELECT t.*, u.name user_name, u.role user_role,
         (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id=t.id AND m.from_studio=0 AND m.seen_by_studio=0) unread
       FROM chat_threads t JOIN users u ON u.id=t.user_id ORDER BY t.last_at DESC`).all();
-    return send(res, 200, { threads: rows.map(threadRow), studio: true });
+    // threadRow reads the last message, so each one is a promise: wait for all
+    // of them, or every thread goes out as an empty {}.
+    const threads = await Promise.all(rows.map(threadRow));
+    for (const t of threads) if (chatOwnerHidden(user, t.user_role)) hideChatOwner(t);
+    return send(res, 200, { threads, studio: true });
   }
   const rows = await db.prepare(`SELECT t.*,
       (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id=t.id AND m.from_studio=1 AND m.seen_by_user=0) unread
     FROM chat_threads t WHERE t.user_id=? ORDER BY t.last_at DESC`).all(user.id);
-  send(res, 200, { threads: rows.map(threadRow), studio: false });
+  send(res, 200, { threads: await Promise.all(rows.map(threadRow)), studio: false });
 };
 
 // Start an enquiry. The first message goes with it.
@@ -2895,9 +4724,9 @@ api['POST /api/chats'] = async (req, res, user) => {
   await db.prepare('INSERT INTO chat_messages (thread_id,user_id,from_studio,body,image,media,seen_by_user) VALUES (?,?,0,?,?,?,1)')
     .run(tid, user.id, body || null, await maybeImage(b.image), media.length ? JSON.stringify(media) : null);
   const line = briefLine(brief);
-  await notifyRoles(['admin', 'manager', 'staff'], {
-    type: 'chat', title: `${user.name} asks about ${topicWord[topic]}`,
-    body: (line || body).slice(0, 90), link_page: 'chats', link_id: tid, actor_name: user.name,
+  await notifyChatTeam(user, {
+    type: 'chat', title: (name) => `${name} asks about ${topicWord[topic]}`,
+    body: (line || body).slice(0, 90), link_page: 'chats', link_id: tid,
   }, user.id);
   send(res, 200, { id: tid });
 };
@@ -2907,21 +4736,25 @@ api['GET /api/chats/:id'] = async (req, res, user, url, params) => {
   if (!requireAuth(user, res)) return;
   const t = await db.prepare('SELECT t.*,u.name user_name,u.role user_role FROM chat_threads t JOIN users u ON u.id=t.user_id WHERE t.id=?').get(params.id);
   if (!t) return send(res, 404, { error: 'not found' });
-  if (!isStudio(user) && t.user_id !== user.id) return send(res, 403, { error: 'forbidden' });
-  if (isStudio(user)) await db.prepare('UPDATE chat_messages SET seen_by_studio=1 WHERE thread_id=? AND from_studio=0').run(t.id);
+  const studio = readsAllChats(user);
+  if (!studio && t.user_id !== user.id) return send(res, 403, { error: 'forbidden' });
+  if (studio) await db.prepare('UPDATE chat_messages SET seen_by_studio=1 WHERE thread_id=? AND from_studio=0').run(t.id);
   else await db.prepare('UPDATE chat_messages SET seen_by_user=1 WHERE thread_id=? AND from_studio=1').run(t.id);
   const messages = await db.prepare(`SELECT m.*, u.name author_name FROM chat_messages m JOIN users u ON u.id=m.user_id
     WHERE m.thread_id=? ORDER BY m.id`).all(t.id);
   messages.forEach((m) => { try { m.media = m.media ? JSON.parse(m.media) : []; } catch (e) { m.media = []; } });
   try { t.brief = t.brief ? JSON.parse(t.brief) : null; } catch (e) { t.brief = null; }
-  send(res, 200, { thread: t, messages, studio: isStudio(user) });
+  if (studio && chatOwnerHidden(user, t.user_role)) hideChatOwner(t, messages);
+  send(res, 200, { thread: t, messages, studio });
 };
 
 api['POST /api/chats/:id/messages'] = async (req, res, user, url, params) => {
   if (!requireAuth(user, res)) return;
   const t = await db.prepare('SELECT * FROM chat_threads WHERE id=?').get(params.id);
   if (!t) return send(res, 404, { error: 'not found' });
-  const studio = isStudio(user);
+  // Answering as the studio takes messages Edit; anyone else writes only in
+  // her own thread, as herself.
+  const studio = answersChats(user);
   if (!studio && t.user_id !== user.id) return send(res, 403, { error: 'forbidden' });
   const b = await readBody(req);
   const body = (b.body || '').trim();
@@ -2934,16 +4767,17 @@ api['POST /api/chats/:id/messages'] = async (req, res, user, url, params) => {
   if (studio) {
     await notify(t.user_id, { type: 'chat', title: `Dalia Bassel replied`, body: (body || 'Sent a photo').slice(0, 90), link_page: 'help', link_id: t.id, actor_name: user.name });
   } else {
-    await notifyRoles(['admin', 'manager', 'staff'], {
-      type: 'chat', title: `${user.name} · ${topicWord[t.topic]}`, body: (body || 'Sent a photo').slice(0, 90),
-      link_page: 'chats', link_id: t.id, actor_name: user.name,
+    await notifyChatTeam(user, {
+      type: 'chat', title: (name) => `${name} · ${topicWord[t.topic]}`, body: (body || 'Sent a photo').slice(0, 90),
+      link_page: 'chats', link_id: t.id,
     }, user.id);
   }
   send(res, 200, { ok: true });
 };
 
+// Marking a thread handled (or open again) is the studio's side: messages Edit,
+// checked by the gate in access.js.
 api['PUT /api/chats/:id'] = async (req, res, user, url, params) => {
-  if (!requireStaffish(user, res)) return;
   const b = await readBody(req);
   await db.prepare('UPDATE chat_threads SET status=? WHERE id=?').run(b.status === 'closed' ? 'closed' : 'open', params.id);
   send(res, 200, { ok: true });
@@ -2974,30 +4808,50 @@ api['POST /api/notifications/:id/read'] = async (req, res, user, url, params) =>
 // ================= DRESS UPDATE THREAD (two-way notes/photos) =================
 function dressAccessible(user, d) {
   if (!d) return false;
-  if (['admin', 'manager', 'staff'].includes(user.role)) return true;
-  return d.customer_user_id === user.id; // clients: only their own dress
+  if (can(user, 'dresses', 'view')) return true; // the studio: any dress
+  return can(user, 'dresses', 'own') && d.customer_user_id === user.id; // clients: only their own dress
 }
 api['GET /api/dresses/:id/updates'] = async (req, res, user, url, params) => {
-  if (!requireAuth(user, res)) return;
   const d = await db.prepare('SELECT * FROM dresses WHERE id=?').get(params.id);
   if (!dressAccessible(user, d)) return send(res, 403, { error: 'forbidden' });
   // opening the thread clears the red dot for this viewer
   await db.prepare("UPDATE notifications SET is_read=1 WHERE user_id=? AND is_read=0 AND link_page='dress' AND link_id=?").run(user.id, Number(params.id));
-  send(res, 200, await db.prepare('SELECT * FROM dress_updates WHERE dress_id=? ORDER BY id').all(params.id));
+  const rows = await db.prepare('SELECT * FROM dress_updates WHERE dress_id=? ORDER BY id').all(params.id);
+  // The workroom works from her notes and photos but never learns who she is
+  // (see stripClient): her lines come through as "Client", without her account.
+  // She herself is not the workroom: on her own dress she sees her own name.
+  const herOwn = d.customer_user_id && d.customer_user_id === user.id;
+  if (!seesClients(user) && !herOwn) {
+    for (const u of rows) {
+      if (u.author_role === 'customer' || (d.customer_user_id && u.author_id === d.customer_user_id)) {
+        u.author_name = 'Client'; u.author_id = null;
+      }
+    }
+  }
+  send(res, 200, rows);
 };
 api['POST /api/dresses/:id/updates'] = async (req, res, user, url, params) => {
-  if (!requireAuth(user, res)) return;
   const d = await db.prepare('SELECT * FROM dresses WHERE id=?').get(params.id);
   if (!dressAccessible(user, d)) return send(res, 403, { error: 'forbidden' });
+  // Own: she writes to the studio about her dress. On the studio side, writing
+  // to a client takes Edit (reading the thread is only View).
+  const fromClient = !can(user, 'dresses', 'view');
+  // the whole studio side (View and up) may write to the client, as staff always could
+  if (!fromClient && !need(user, res, 'dresses', 'view')) return;
   const b = await readBody(req);
   const img = await maybeImage(b.image);
   if (!b.body && !img) return send(res, 400, { error: 'Write a note or add a photo' });
   const r = await db.prepare('INSERT INTO dress_updates (dress_id,author_id,author_name,author_role,body,image) VALUES (?,?,?,?,?,?)')
     .run(params.id, user.id, user.name, user.role, b.body || null, img);
   const preview = (b.body || '📷 New photo').slice(0, 90);
-  if (user.role === 'customer') {
+  if (fromClient) {
     // client -> studio: red dot on the dress for every admin/manager
-    await notifyRoles(['admin', 'manager'], { type: 'dress', title: `Client ${d.customer_name} sent a note`, body: preview, link_page: 'dress', link_id: Number(params.id), actor_name: user.name }, user.id);
+    // ...but only those who still read the dress book, and her name only for
+    // whoever may see clients (as the dress list shows it to them)
+    await notifyWho((u) => ['admin', 'manager'].includes(u.role) && can(u, 'dresses', 'view'), (u) => {
+      const sees = seesClients(u);
+      return { type: 'dress', title: sees ? `Client ${d.customer_name} sent a note` : `Dress #${d.id}: the client sent a note`, body: preview, link_page: 'dress', link_id: Number(params.id), actor_name: sees ? user.name : 'Client' };
+    }, user.id);
   } else {
     // studio (admin/manager/staff) -> client, and keep admins in the loop for manager/staff posts
     await notify(d.customer_user_id, { type: 'dress', title: `Update on ${d.customer_name}'s dress`, body: preview, link_page: 'dress', link_id: Number(params.id), image: img, actor_name: user.name });
@@ -3021,12 +4875,48 @@ function match(method, pathname) {
       if (r.parts[i].startsWith(':')) params[r.parts[i].slice(1)] = decodeURIComponent(segs[i]);
       else if (r.parts[i] !== segs[i]) { ok = false; break; }
     }
-    if (ok) return { handler: r.handler, params };
+    if (ok) return { handler: r.handler, params, key: r.key };
   }
   return null;
 }
 
-function serveStatic(req, res, pathname) {
+// Uploaded files answer only to a signed-in person: a dress photo, a client's
+// chat picture or a student's homework must not be readable by anyone who
+// gets hold of the address. The exceptions are the files the public pages show
+// before sign-in — the About page, the home cover, the feed's posts and media,
+// and images kept in the settings (logo and the like). That list comes from the
+// database and is kept for a minute, so a new cover is public within 60 s.
+const PUBLIC_UPLOADS_TTL = 60 * 1000;
+let publicUploads = { at: 0, names: null };
+const MEDIA_FILE = /\.(jpe?g|png|webp|gif|mp4|mov|webm)$/i;
+async function publicUploadNames() {
+  if (publicUploads.names && Date.now() - publicUploads.at < PUBLIC_UPLOADS_TTL) return publicUploads.names;
+  const names = new Set();
+  // Blob URLs are served by Blob, not here; a disk-era value is a bare filename.
+  const add = (v) => {
+    if (!v || store.isUrl(v)) return;
+    const n = path.basename(String(v).replace(/^\/?uploads\//, ''));
+    if (n && n !== '.' && n !== '..') names.add(n);
+  };
+  const about = await db.prepare('SELECT image, home_image FROM about WHERE id=1').get();
+  if (about) { add(about.image); add(about.home_image); }
+  for (const p of await db.prepare('SELECT image FROM dalia_posts').all()) add(p.image);
+  for (const m of await db.prepare('SELECT file, poster FROM dalia_media').all()) { add(m.file); add(m.poster); }
+  for (const s of await db.prepare('SELECT value FROM settings').all()) if (MEDIA_FILE.test(String(s.value || '').trim())) add(String(s.value).trim());
+  publicUploads = { at: Date.now(), names };
+  return names;
+}
+// Is /uploads/<name> one of the public files above?
+async function isPublicUpload(pathname) {
+  let rel;
+  try { rel = decodeURIComponent(pathname.slice('/uploads/'.length)); } catch (e) { return false; }
+  return (await publicUploadNames()).has(rel);
+}
+
+// `open` says an upload is one of the public files: shared caches may keep it.
+// Anything else is the signed-in person's alone, so only her browser keeps it.
+function serveStatic(req, res, pathname, open = false) {
+  const uploadCache = `${open ? 'public' : 'private'}, max-age=31536000, immutable`;
   let filePath, root;
   if (pathname.startsWith('/uploads/')) {
     root = UPLOAD_DIR;
@@ -3039,7 +4929,8 @@ function serveStatic(req, res, pathname) {
     const forNext = pathname === '/next' || pathname === '/next/';
     filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : forNext ? 'next/index.html' : pathname);
   }
-  if (!path.resolve(filePath).startsWith(path.resolve(root))) return send(res, 403, { error: 'forbidden' });
+  // inside the folder itself: "uploads2/…" also starts with "uploads"
+  if (!path.resolve(filePath).startsWith(path.resolve(root) + path.sep)) return send(res, 403, { error: 'forbidden' });
 
   // Uploaded media is streamed, and honours Range — without this iOS will not
   // play a video inline, and a large file would be read wholly into memory.
@@ -3047,7 +4938,7 @@ function serveStatic(req, res, pathname) {
     return fs.stat(filePath, (err, st) => {
       if (err || !st.isFile()) return send(res, 404, { error: 'not found' });
       const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-      const base = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Cache-Control': 'public, max-age=31536000, immutable' };
+      const base = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Cache-Control': uploadCache };
       const range = req.headers.range;
       const m = range && /^bytes=(\d*)-(\d*)$/.exec(range.trim());
       if (m) {
@@ -3080,19 +4971,25 @@ function serveStatic(req, res, pathname) {
     const ext = path.extname(filePath).toLowerCase();
     const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream' };
     // uploaded files have unique immutable names -> let the browser cache them forever
-    if (pathname.startsWith('/uploads/')) headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+    if (pathname.startsWith('/uploads/')) headers['Cache-Control'] = uploadCache;
     res.writeHead(200, headers);
     res.end(data);
   });
 }
 
-// What a visitor may touch. Everything else answers 403.
-const VISITOR_OK = [
-  '/api/me', '/api/login', '/api/logout', '/api/register', '/api/profile',
-  '/api/settings', '/api/my-permissions',
-  '/api/dalia', '/api/about', '/api/public',
-  '/api/chats', '/api/notifications', '/api/upload',
-];
+// Does this person meet a route's need? (see access.js for the shapes)
+function allowedBy(user, need) {
+  if (need.public) return true;
+  if (!user) return false;
+  if (need.any) return need.any.some((n) => can(user, n.app, n.level));
+  return can(user, need.app, need.level);
+}
+// Every route must be declared; say so loudly at start-up rather than at the
+// first refused click.
+{
+  const missing = Object.keys(api).filter((k) => !ROUTES[k]);
+  if (missing.length) console.warn('Routes with no right declared (they will be refused):\n  ' + missing.join('\n  '));
+}
 
 // One request. Vercel hands a function the same (req, res) Node gives a server,
 // so this is the handler for both — exported for serverless, and wrapped in an
@@ -3113,13 +5010,23 @@ async function handle(req, res) {
       const m = match(req.method, pathname);
       if (!m) return send(res, 404, { error: 'route not found' });
       const user = await getUser(req);
-      // A visitor is not a member of the academy yet: the feed, who we are, and
-      // talking to us. Everything else is refused here rather than relying on each
-      // endpoint to scope itself — new endpoints are then closed by default.
-      if (user && user.role === 'visitor' && !VISITOR_OK.some((p) => pathname === p || pathname.startsWith(p + '/'))) {
-        return send(res, 403, { error: 'Ask the studio to give you access to this part of the app.' });
+      // Every route says which right it needs (access.js). Checked here, once,
+      // before any handler runs — and a route nobody has declared is refused, so
+      // a new endpoint is closed until someone decides who may use it.
+      const need = ROUTES[m.key];
+      if (!need) { console.warn('No right declared for ' + m.key); return send(res, 403, { error: 'Not allowed' }); }
+      if (!allowedBy(user, need)) {
+        if (!user) return send(res, 401, { error: 'unauthorized' });
+        return send(res, 403, { error: 'You do not have access to this part of the app. Ask the studio.' });
       }
       return await m.handler(req, res, user, url, m.params);
+    }
+    // An uploaded file needs a signed-in person unless a public page shows it
+    // (see publicUploadNames).
+    if (pathname.startsWith('/uploads/')) {
+      const open = await isPublicUpload(pathname);
+      if (!open && !(await getUser(req))) return send(res, 401, { error: 'unauthorized' });
+      return serveStatic(req, res, pathname, open);
     }
     serveStatic(req, res, pathname);
   } catch (e) {
