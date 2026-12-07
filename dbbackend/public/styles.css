@@ -1,3 +1,9 @@
+/* Fonts, served from /fonts (self-hosted, SIL Open Font License: see /fonts/*-OFL.txt).
+   Variable woff2 files from Google Fonts, Latin + Latin-ext only; Arabic uses the phone's own font. */
+@font-face{font-family:"Cormorant Garamond";font-style:normal;font-weight:500 600;font-display:swap;src:url(/fonts/CormorantGaramond-latin-ext.woff2) format("woff2");unicode-range:U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF}
+@font-face{font-family:"Cormorant Garamond";font-style:normal;font-weight:500 600;font-display:swap;src:url(/fonts/CormorantGaramond-latin.woff2) format("woff2");unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
+@font-face{font-family:"Inter";font-style:normal;font-weight:400 600;font-display:swap;src:url(/fonts/Inter-latin-ext.woff2) format("woff2");unicode-range:U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF}
+@font-face{font-family:"Inter";font-style:normal;font-weight:400 600;font-display:swap;src:url(/fonts/Inter-latin.woff2) format("woff2");unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
 /* ===================================================================
    COLOUR TOKENS — every colour in the app comes from here.
    Light = theme A "Plum, refined"; dark = its night twin ("Plum after
@@ -148,7 +154,7 @@
   --grad-soft:linear-gradient(135deg,var(--card) 0%,var(--grad-soft-to) 100%);
   --shadow:0 10px 30px rgba(var(--shadow-rgb),.10); --shadow-sm:0 4px 14px rgba(var(--shadow-rgb),.07);
   /* type: Cormorant Garamond for display, Inter for everything else
-     (loaded in index.html; TODO self-host the woff2 files) */
+     (self-hosted, @font-face at the top of this file) */
   --serif:"Cormorant Garamond","Bodoni MT",Didot,Georgia,"Noto Naskh Arabic","Geeza Pro","Times New Roman",serif;
   --sans:"Inter",-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,system-ui,"Helvetica Neue",Arial,sans-serif;
   --r:16px;

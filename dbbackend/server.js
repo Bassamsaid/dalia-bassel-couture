@@ -93,7 +93,7 @@ const MIME = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
   '.gif': 'image/gif', '.svg': 'image/svg+xml', '.webp': 'image/webp',
   '.ico': 'image/x-icon', '.mp4': 'video/mp4', '.webm': 'video/webm',
-  '.mov': 'video/quicktime',
+  '.mov': 'video/quicktime', '.woff2': 'font/woff2',
 };
 
 // ---------- helpers ----------

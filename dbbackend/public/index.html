@@ -18,11 +18,9 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
-  <!-- Type: Cormorant Garamond (display) + Inter (text), the --serif / --sans tokens.
-       TODO: self-host the woff2 files (and drop these three lines) once the look is approved. -->
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600&family=Inter:wght@400;500;600&display=swap" />
+  <!-- Type: Cormorant Garamond (display) + Inter (text), the --serif / --sans tokens; self-hosted in /fonts. -->
+  <link rel="preload" href="/fonts/Inter-latin.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="/fonts/CormorantGaramond-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/stock.css" />
 </head>
