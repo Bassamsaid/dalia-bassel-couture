@@ -6,8 +6,8 @@
 @font-face{font-family:"Inter";font-style:normal;font-weight:400 600;font-display:swap;src:url(/fonts/Inter-latin.woff2) format("woff2");unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
 /* ===================================================================
    COLOUR TOKENS — every colour in the app comes from here.
-   Light = theme A "Plum, refined"; dark = its night twin ("Plum after
-   dark"). The theme is chosen under Me (Light / Dark / Automatic) and set
+   Light = "Peony Pop" (fuchsia on warm cream); dark = its night twin
+   (berry-black with neon-soft pink). The theme is chosen under Me (Light / Dark / Automatic) and set
    on <html data-theme="light|dark"> by a tiny script in index.html before
    the first paint. An --x-rgb triplet is for see-through use:
    rgba(var(--x-rgb),.3). Shadows may stay black.
@@ -16,124 +16,124 @@
   color-scheme:light;
   /* the phone's status bar (meta theme-color): app.js and web/src/main.jsx read
      this; only the pre-paint scripts in the two index.html files repeat it */
-  --theme-bar:#3b1d48;
+  --theme-bar:#b0124f;
   /* surfaces: page, cards, table cells, the soft fills behind things */
-  --bg:#f7f5f8; --bg-rgb:247,245,248;
+  --bg:#fff3f2; --bg-rgb:255,243,242;
   --card:#ffffff; --card-rgb:255,255,255;
-  --card-tint:#f4eff6; --card-tint-rgb:244,239,246;
-  --soft:#efe9f1;
-  --soft2:#f6eef2;
-  --tint:#f2ecf4;
-  --zebra:#f9f7fa;
-  --row-gone:#faf8fa;
-  --cell-head:#f8f4f9;
-  --cell-line:#ebe4ee;
-  --rule:#cdc2d2;
-  --well:#eeeeee;
-  --bg-glow-1:#f1ebf3;
-  --bg-glow-2:#f6f0f2;
-  --bg-top:#faf8fa;
-  --bg-bottom:#f8f2f5;
+  --card-tint:#fff0f3; --card-tint-rgb:255,240,243;
+  --soft:#fde7ee;
+  --soft2:#fef0ea;
+  --tint:#fdebf1;
+  --zebra:#fffafa;
+  --row-gone:#fdf8f7;
+  --cell-head:#fff2f5;
+  --cell-line:#f6dfe6;
+  --rule:#e8bccb;
+  --well:#f9e6ec;
+  --bg-glow-1:#ffe4ee;
+  --bg-glow-2:#fff0e4;
+  --bg-top:#fffaf6;
+  --bg-bottom:#fff0f2;
   /* text and lines */
-  --ink:#1c1420; --ink-rgb:28,20,32;
-  --ink-2:#3a3040;
-  --ink-3:#4a4250;
-  --muted:#5f5767; --muted-rgb:95,87,103;
-  --line:#e3dce7;
-  --chev:#b5adbb;
-  --ph:#8f8796;
+  --ink:#360a20; --ink-rgb:54,10,32;
+  --ink-2:#4f1a36;
+  --ink-3:#5f3048;
+  --muted:#734d60; --muted-rgb:115,77,96;
+  --line:#f4d2df;
+  --chev:#cfa8b8;
+  --ph:#8a5a72;
   /* brand: buttons, links, the gradient and its accents */
-  --primary:#5b2a6e; --primary-rgb:91,42,110;
-  --primary-2:#7a4690;
-  --primary-deep:#4c2160; --primary-deep-rgb:76,33,96;
-  --primary-mid:#6e3a84; --primary-mid-rgb:110,58,132;
-  --primary-ink:#4a2560;
-  --primary-pale:#f1e8f3;
-  --primary-line:#ddcfe2;
-  --accent:#a8456f; --accent-rgb:168,69,111;
-  --accent-deep:#94375f; --accent-deep-rgb:148,55,95;
-  --accent-ink:#8e2f5a; --accent-ink-rgb:142,47,90;
-  --ripple:#a8456f; --ripple-rgb:168,69,111;
-  --gold:#b39866; --gold-rgb:179,152,102;
-  --gold-light:#d9a45f;
-  --dress-deep:#4f1d3a;
-  --mat-2:#c0708f;
+  --primary:#c2185b; --primary-rgb:194,24,91;
+  --primary-2:#e0337e;
+  --primary-deep:#a8104d; --primary-deep-rgb:168,16,77;
+  --primary-mid:#d01f66; --primary-mid-rgb:208,31,102;
+  --primary-ink:#9c1150;
+  --primary-pale:#fde3ee;
+  --primary-line:#f7c0d6;
+  --accent:#d0365c; --accent-rgb:208,54,92;
+  --accent-deep:#b42a4c; --accent-deep-rgb:180,42,76;
+  --accent-ink:#ad2748; --accent-ink-rgb:173,39,72;
+  --ripple:#e0337e; --ripple-rgb:224,51,126;
+  --gold:#9a7232; --gold-rgb:154,114,50;
+  --gold-light:#eab57a;
+  --dress-deep:#7a1440;
+  --mat-2:#f08bb4;
   /* status: ok / warn / bad and their soft fills */
-  --ok:#26704b; --ok-rgb:38,112,75;
-  --ok-2:#2e8a5c;
+  --ok:#23704f; --ok-rgb:35,112,79;
+  --ok-2:#2b8a60;
   --ok-bright:#1f9d6b;
   --ok-light:#5ed4a8;
   --ok-deep:#0f3d2e;
-  --ok-soft:#e6f3eb;
-  --ok-bg:#eef7f1;
-  --ok-line:#cfe7d9;
-  --warn:#9a6210; --warn-rgb:154,98,16;
-  --warn-mark:#d9a441;
-  --warn-ink:#8a560a;
-  --warn-soft:#f8efdb;
-  --warn-bg:#faf6ec;
-  --warn-line:#eadfc4;
-  --bad:#b3263d; --bad-rgb:179,38,61;
-  --bad-deep:#5b1220;
-  --bad-soft:#fbe7eb;
-  --bad-bg:#fdf2f4;
-  --bad-line:#eecfd5;
-  --err-1:#a3243a;
-  --err-2:#bf3a51;
-  --err-glow:#a3243a; --err-glow-rgb:163,36,58;
-  --mut-soft:#eeebf0;
+  --ok-soft:#e3f4ea;
+  --ok-bg:#eef8f2;
+  --ok-line:#cde9d9;
+  --warn:#975c0c; --warn-rgb:151,92,12;
+  --warn-mark:#e8a840;
+  --warn-ink:#87510a;
+  --warn-soft:#fcefd9;
+  --warn-bg:#fef7ec;
+  --warn-line:#f1dec0;
+  --bad:#b3261e; --bad-rgb:179,38,30;
+  --bad-deep:#5c140e;
+  --bad-soft:#fde6e2;
+  --bad-bg:#fff3f0;
+  --bad-line:#f3cdc6;
+  --err-1:#a8261c;
+  --err-2:#c63d30;
+  --err-glow:#a8261c; --err-glow-rgb:168,38,28;
+  --mut-soft:#fbeaf0;
   /* the rights levels in Configuration > Rights */
-  --lv-n-bg:#f2eef0;
-  --lv-n:#aa9ea6;
-  --lv-o-bg:#f2ecf4;
-  --lv-o:#5f3a78;
+  --lv-n-bg:#fbecf1;
+  --lv-n:#86596e;
+  --lv-o-bg:#f3e6f7; /* "own" rights level: violet on purpose — the one hue none of the other levels (grey, blue, green, amber, red) uses */
+  --lv-o:#7a2a8c;
   --lv-v-bg:#e6f0fb;
   --lv-v:#2c6db3;
   /* shadow tint, the dimmed backdrop behind sheets, dark veils over photos */
-  --shadow-rgb:74,47,85;
-  --scrim:#241a2a; --scrim-rgb:36,26,42;
-  --overlay:#1a1020; --overlay-rgb:26,16,32;
+  --shadow-rgb:150,30,80;
+  --scrim:#2a0f1c; --scrim-rgb:42,15,28;
+  --overlay:#1f0a15; --overlay-rgb:31,10,21;
   /* the four colours of a dress's cost bar: materials, other costs, hours, profit */
-  --c-mat:#e2b360;
+  --c-mat:#ebb35f;
   --c-other:#8cb9dc;
-  --c-lab:#cdb0dd;
+  --c-lab:#f4a3c4;
   --c-profit:#5fbf90;
   /* the soft squares behind each app's icon */
-  --tile-dresses:#f8e6ec;
-  --tile-academy:#f1e8f3;
+  --tile-dresses:#ffe1ec;
+  --tile-academy:#fde6f1;
   --tile-classroom:#e3effd;
   --tile-hr:#e3f7ec;
-  --tile-payroll:#fff1d9;
-  --tile-finance:#fde6e3;
+  --tile-payroll:#fff0d6;
+  --tile-finance:#ffe5df;
   --tile-purchases:#e9f3e0;
-  --tile-feed:#f2e7f4;
-  --tile-me:#f5e8ef;
+  --tile-feed:#ffe9f0;
+  --tile-me:#ffeee6;
   --tile-messages:#e0f4f6;
-  --tile-members:#e6eaf0;
-  --tile-settings:#ece9e4;
+  --tile-members:#fbe4ec;
+  --tile-settings:#fdece6;
   /* section colours: [start, end, glow] of the coloured icons per page */
   --teal:#0f766e; --teal-rgb:15,118,110;
   --teal-2:#14b8a6;
   --teal-soft:#5eead4;
-  --sec-rounds:#4a2160; --sec-rounds-rgb:74,33,96;
-  --sec-rounds-2:#a98bb8;
-  --sec-members:#5f3a6e; --sec-members-rgb:95,58,110;
-  --sec-members-2:#b39abd;
+  --sec-rounds:#a8104d; --sec-rounds-rgb:168,16,77;
+  --sec-rounds-2:#f3a3c3;
+  --sec-members:#8e1a4f; --sec-members-rgb:142,26,79;
+  --sec-members-2:#eaa6c2;
   --sec-finance:#b3873a; --sec-finance-rgb:179,135,58;
   --sec-finance-2:#e8c477;
   --sec-courses:#2563eb; --sec-courses-rgb:37,99,235;
   --sec-courses-2:#7ea8ff;
-  --sec-homework-2:#d9a5bd;
+  --sec-homework-2:#f5a9c8;
   --sec-quizzes:#0f8f80; --sec-quizzes-rgb:15,143,128;
   --sec-quizzes-2:#5ed4c6;
-  --sec-dresses-2:#d6a0b8;
-  --sec-dalia-2:#c9a6d4;
-  --sec-attendance:#4f46e5; --sec-attendance-rgb:79,70,229;
-  --sec-attendance-2:#9aa5ff;
+  --sec-dresses-2:#f4a0c0;
+  --sec-dalia-2:#f7b6cf;
+  --sec-attendance:#d02f6a; --sec-attendance-rgb:208,47,106;
+  --sec-attendance-2:#f7a1c0;
   --sec-notes:#c2622a; --sec-notes-rgb:194,98,42;
   --sec-notes-2:#f3a97a;
-  --sec-about-2:#b5adbb;
-  --sec-clients-2:#d6a3b9;
+  --sec-about-2:#cfa8b8;
+  --sec-clients-2:#f2a8c6;
   --sec-margin:#0d8a5f; --sec-margin-rgb:13,138,95;
   --sec-margin-2:#6ee7b7;
   --sec-expenses:#1f6f8b; --sec-expenses-rgb:31,111,139;
@@ -144,12 +144,12 @@
   --on-primary:#ffffff; --on-primary-rgb:255,255,255; /* text and icons on a filled primary / status / gradient surface */
   --on-photo:#ffffff; --on-photo-rgb:255,255,255; /* text and marks over a photo: stays light in both themes */
   --sheen-rgb:255,255,255;          /* the soft glow in the corner of a coloured card */
-  --track:rgba(0,0,0,.07);          /* the empty part of a thin progress bar */
-  --shade-rgb:0,0,0;                /* a faint darkening: pressed rows, quiet fills */
-  /* the one plum gradient (buttons, hero, active chip) and the soft one behind stat cards */
-  --grad-from:#4c2160; --grad-to:#6e3a84;
-  --grad-soft-to:#f4eff6;
-  --c-lab-hero:#cdb0dd;               /* "hours" in the cost bar on the filled dress hero */
+  --track:rgba(54,10,32,.08);         /* the empty part of a thin progress bar */
+  --shade-rgb:54,10,32;              /* a faint darkening: pressed rows, quiet fills */
+  /* the one brand gradient (buttons, hero, active chip) and the soft one behind stat cards */
+  --grad-from:#b0124f; --grad-to:#d6246a;
+  --grad-soft-to:#fff0f3;
+  --c-lab-hero:#f4a3c4;               /* "hours" in the cost bar on the filled dress hero */
   --grad:linear-gradient(135deg,var(--grad-from) 0%,var(--grad-to) 100%);
   --grad-soft:linear-gradient(135deg,var(--card) 0%,var(--grad-soft-to) 100%);
   --shadow:0 10px 30px rgba(var(--shadow-rgb),.10); --shadow-sm:0 4px 14px rgba(var(--shadow-rgb),.07);
@@ -159,128 +159,128 @@
   --sans:"Inter",-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,system-ui,"Helvetica Neue",Arial,sans-serif;
   --r:16px;
 }
-/* Plum after dark. Screen only: whatever is printed stays on white paper. */
+/* Peony Pop after dark (berry-black, neon-soft pink). Screen only: whatever is printed stays on white paper. */
 @media screen{
 :root[data-theme="dark"]{
   color-scheme:dark;
-  --theme-bar:#150f19;
+  --theme-bar:#1a0b14;
   /* surfaces: page, cards, table cells, the soft fills behind things */
-  --bg:#150f19; --bg-rgb:21,15,25;
-  --card:#211928; --card-rgb:33,25,40;
-  --card-tint:#291f30; --card-tint-rgb:41,31,48;
-  --soft:#2c2234;
-  --soft2:#2d2230;
-  --tint:#2f2437;
-  --zebra:#261d2c;
-  --row-gone:#1c1521;
-  --cell-head:#2c2133;
-  --cell-line:#3b3043;
-  --rule:#5c4f66;
-  --well:#2c2234;
-  --bg-glow-1:#24182c;
-  --bg-glow-2:#1f1420;
-  --bg-top:#1e1524;
-  --bg-bottom:#1f1420;
+  --bg:#1a0b14; --bg-rgb:26,11,20;
+  --card:#2a1020; --card-rgb:42,16,32;
+  --card-tint:#321426; --card-tint-rgb:50,20,38;
+  --soft:#35182b;
+  --soft2:#351b27;
+  --tint:#38192d;
+  --zebra:#2c1322;
+  --row-gone:#200d18;
+  --cell-head:#331628;
+  --cell-line:#48233a;
+  --rule:#704058;
+  --well:#35182b;
+  --bg-glow-1:#301226;
+  --bg-glow-2:#2a1019;
+  --bg-top:#22101b;
+  --bg-bottom:#27101d;
   /* text and lines */
-  --ink:#f2ebf4; --ink-rgb:242,235,244;
-  --ink-2:#ded3e3;
-  --ink-3:#c4b9cb;
-  --muted:#b1a6b9; --muted-rgb:177,166,185;
-  --line:#3b3043;
-  --chev:#7e7287;
-  --ph:#8c8095;
+  --ink:#fcecf3; --ink-rgb:252,236,243;
+  --ink-2:#f2d7e3;
+  --ink-3:#dfbfce;
+  --muted:#d1a6ba; --muted-rgb:209,166,186;
+  --line:#52223f;
+  --chev:#8f6879;
+  --ph:#9e7c8c;
   /* brand: buttons, links, the gradient and its accents */
-  --primary:#c9a0dc; --primary-rgb:201,160,220;
-  --primary-2:#d7b6e6;
-  --primary-deep:#bb8fd0; --primary-deep-rgb:187,143,208;
-  --primary-mid:#c497d8; --primary-mid-rgb:196,151,216;
-  --primary-ink:#e4cfee;
-  --primary-pale:#33253d;
-  --primary-line:#5e4470;
-  --accent:#dc9cba; --accent-rgb:220,156,186;
-  --accent-deep:#e29bb9; --accent-deep-rgb:226,155,185;
-  --accent-ink:#e9a6c2; --accent-ink-rgb:233,166,194;
-  --ripple:#dc9cba; --ripple-rgb:220,156,186;
-  --gold:#a88a55; --gold-rgb:168,138,85;
-  --gold-light:#e6c48a;
-  --dress-deep:#7a3a5e;
-  --mat-2:#e8b3cb;
+  --primary:#ff8cc0; --primary-rgb:255,140,192;
+  --primary-2:#ffa8d0;
+  --primary-deep:#ff7ab5; --primary-deep-rgb:255,122,181;
+  --primary-mid:#ff85bb; --primary-mid-rgb:255,133,187;
+  --primary-ink:#ffd3e6;
+  --primary-pale:#401832;
+  --primary-line:#7a3155;
+  --accent:#ff9aa8; --accent-rgb:255,154,168;
+  --accent-deep:#ff8a9b; --accent-deep-rgb:255,138,155;
+  --accent-ink:#ffadb9; --accent-ink-rgb:255,173,185;
+  --ripple:#ff8cc0; --ripple-rgb:255,140,192;
+  --gold:#b8925c; --gold-rgb:184,146,92;
+  --gold-light:#f0c48e;
+  --dress-deep:#8a2a58;
+  --mat-2:#ffb0d0;
   /* status: ok / warn / bad and their soft fills */
   --ok:#6fcf97; --ok-rgb:111,207,151;
   --ok-2:#8fdcae;
   --ok-bright:#7fd0a0;
   --ok-light:#a8ecc6;
   --ok-deep:#3f9a6c;
-  --ok-soft:#183027;
-  --ok-bg:#1a3229;
+  --ok-soft:#16302a;
+  --ok-bg:#18302a;
   --ok-line:#2c5a44;
   --warn:#f2a03c; --warn-rgb:242,160,60;
   --warn-mark:#f2a03c;
   --warn-ink:#f5ad55;
-  --warn-soft:#3a2a16;
-  --warn-bg:#2c2419;
+  --warn-soft:#3d2414;
+  --warn-bg:#2e1a16;
   --warn-line:#5a4628;
-  --bad:#f37b85; --bad-rgb:243,123,133;
-  --bad-deep:#c55a72;
-  --bad-soft:#3e1b26;
-  --bad-bg:#2a1720;
-  --bad-line:#6b3245;
-  --err-1:#ee6a76;
-  --err-2:#f592a6;
-  --err-glow:#5c1626; --err-glow-rgb:92,22,38;
-  --mut-soft:#30283a;
+  --bad:#ff7d70; --bad-rgb:255,125,112;
+  --bad-deep:#d4544a;
+  --bad-soft:#42181a;
+  --bad-bg:#2e1215;
+  --bad-line:#702a2a;
+  --err-1:#f56a5e;
+  --err-2:#ff9286;
+  --err-glow:#5c1a16; --err-glow-rgb:92,26,22;
+  --mut-soft:#38202d;
   /* the rights levels in Configuration > Rights */
-  --lv-n-bg:#30283a;
-  --lv-n:#aa9fb1;
-  --lv-o-bg:#33253d;
-  --lv-o:#d7b6e6;
+  --lv-n-bg:#38202d;
+  --lv-n:#b59ba8;
+  --lv-o-bg:#2e1f3d;
+  --lv-o:#d9b8ff;
   --lv-v-bg:#1f2a33;
   --lv-v:#8fb8dc;
   /* shadow tint, the dimmed backdrop behind sheets, dark veils over photos */
   --shadow-rgb:0,0,0;
-  --scrim:#050306; --scrim-rgb:5,3,6;
-  --overlay:#0b070d; --overlay-rgb:11,7,13;
+  --scrim:#080306; --scrim-rgb:8,3,6;
+  --overlay:#0e050a; --overlay-rgb:14,5,10;
   /* the four colours of a dress's cost bar: materials, other costs, hours, profit */
   --c-mat:#e8b85a;
   --c-other:#7fb6d6;
-  --c-lab:#cfa8e6;
+  --c-lab:#f7a1c6;
   --c-profit:#6fcf97;
   /* the soft squares behind each app's icon */
-  --tile-dresses:#352031;
-  --tile-academy:#33253d;
+  --tile-dresses:#401830;
+  --tile-academy:#3c1830;
   --tile-classroom:#1f2a33;
   --tile-hr:#1d2e24;
   --tile-payroll:#332a1a;
-  --tile-finance:#33241e;
+  --tile-finance:#3a201d;
   --tile-purchases:#252e1f;
-  --tile-feed:#30223a;
-  --tile-me:#322230;
+  --tile-feed:#3d1a2d;
+  --tile-me:#3c1e26;
   --tile-messages:#1c2d2e;
-  --tile-members:#252a2e;
-  --tile-settings:#2b2723;
+  --tile-members:#361a28;
+  --tile-settings:#382024;
   /* section colours: [start, end, glow] of the coloured icons per page */
   --teal:#3a9a8f; --teal-rgb:58,154,143;
   --teal-2:#4fa89b;
   --teal-soft:#72b8ac;
-  --sec-rounds:#a97ec1; --sec-rounds-rgb:169,126,193;
-  --sec-rounds-2:#dcc5e8;
-  --sec-members:#b48cc6; --sec-members-rgb:180,140,198;
-  --sec-members-2:#dbc0e6;
+  --sec-rounds:#ff7ab5; --sec-rounds-rgb:255,122,181;
+  --sec-rounds-2:#ffc4dd;
+  --sec-members:#f08cb8; --sec-members-rgb:240,140,184;
+  --sec-members-2:#ffcfe2;
   --sec-finance:#c8a052; --sec-finance-rgb:200,160,82;
   --sec-finance-2:#ecd29a;
   --sec-courses:#5a8cc8; --sec-courses-rgb:90,140,200;
   --sec-courses-2:#9fc0e6;
-  --sec-homework-2:#e6b2c9;
+  --sec-homework-2:#ffb3cf;
   --sec-quizzes:#45a596; --sec-quizzes-rgb:69,165,150;
   --sec-quizzes-2:#8fdccd;
-  --sec-dresses-2:#e3adc5;
-  --sec-dalia-2:#e2c8ef;
-  --sec-attendance:#7d86d0; --sec-attendance-rgb:125,134,208;
-  --sec-attendance-2:#b4bce6;
+  --sec-dresses-2:#ffadcb;
+  --sec-dalia-2:#ffc4dd;
+  --sec-attendance:#f0709d; --sec-attendance-rgb:240,112,157;
+  --sec-attendance-2:#ffb8d0;
   --sec-notes:#d0844f; --sec-notes-rgb:208,132,79;
   --sec-notes-2:#f0b48c;
-  --sec-about-2:#8c8095;
-  --sec-clients-2:#e6b2c9;
+  --sec-about-2:#9e7c8c;
+  --sec-clients-2:#ffb3cf;
   --sec-margin:#4aa878; --sec-margin-rgb:74,168,120;
   --sec-margin-2:#9fe6c2;
   --sec-expenses:#5a9ab5; --sec-expenses-rgb:90,154,181;
@@ -288,15 +288,15 @@
   --sec-vendors:#4a9ab0; --sec-vendors-rgb:74,154,176;
   --sec-vendors-2:#9fe0ec;
   /* on top of colour */
-  --on-primary:#211928; --on-primary-rgb:33,25,40; /* text and icons on a filled primary / status / gradient surface */
-  --on-photo:#f2ebf4; --on-photo-rgb:242,235,244; /* text and marks over a photo: stays light in both themes */
-  --sheen-rgb:236,214,246;          /* the soft glow in the corner of a coloured card */
-  --track:rgba(242,235,244,.08);          /* the empty part of a thin progress bar */
-  --shade-rgb:242,235,244;                /* a faint darkening: pressed rows, quiet fills */
-  /* the one plum gradient (buttons, hero, active chip) and the soft one behind stat cards */
-  --grad-from:#bb8fd0; --grad-to:#dc9cba;
-  --grad-soft-to:#2c2133;
-  --c-lab-hero:#5b2a6e;               /* "hours" in the cost bar on the filled dress hero */
+  --on-primary:#2a1020; --on-primary-rgb:42,16,32; /* text and icons on a filled primary / status / gradient surface */
+  --on-photo:#fcecf3; --on-photo-rgb:252,236,243; /* text and marks over a photo: stays light in both themes */
+  --sheen-rgb:255,214,232;          /* the soft glow in the corner of a coloured card */
+  --track:rgba(252,236,243,.08);          /* the empty part of a thin progress bar */
+  --shade-rgb:252,236,243;                /* a faint darkening: pressed rows, quiet fills */
+  /* the one brand gradient (buttons, hero, active chip) and the soft one behind stat cards */
+  --grad-from:#ff7ab5; --grad-to:#ffa0b0;
+  --grad-soft-to:#331628;
+  --c-lab-hero:#8a1f52;               /* "hours" in the cost bar on the filled dress hero */
 }
 }
 
@@ -426,9 +426,11 @@ label{display:block;font-size:13px;color:var(--muted);margin:13px 0 5px;font-wei
 input,select,textarea{width:100%;padding:12px 13px;border:1.5px solid var(--line);border-radius:11px;
   font:inherit;background:var(--card);color:var(--ink);transition:border-color .2s,box-shadow .2s}
 input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary-2);box-shadow:0 0 0 3px var(--tint)}
+/* the hint inside an empty field: the theme's own soft rose, never the browser's grey */
+::placeholder{color:var(--ph);opacity:1}
 textarea{min-height:80px;resize:vertical}
 /* Three levels of emphasis. 1: .btn, the one main action of a screen, solid
-   plum (no gradient, no glow). 2: .btn.sec, an ink outline. 3: .btn.ghost,
+   primary (no gradient, no glow). 2: .btn.sec, an ink outline. 3: .btn.ghost,
    a text action with a quiet underline. .btn.danger is the outline in red. */
 .btn{position:relative;overflow:hidden;display:inline-flex;align-items:center;justify-content:center;gap:6px;
   background:var(--primary);color:var(--on-primary);border:none;border-radius:11px;padding:13px 18px;font:inherit;font-weight:600;
@@ -1500,7 +1502,7 @@ button.ap-s:hover{border-color:var(--primary-2);color:var(--primary)}
 
 /* ===== A salary waiting to be confirmed: the first thing she should see ===== */
 .pay-wait{text-align:center;border-inline-start:4px solid var(--ok);
-  background:linear-gradient(150deg,rgba(var(--card-rgb),.95),rgba(var(--ok-rgb),.07))}
+  background:linear-gradient(150deg,var(--card),var(--card-tint))}
 .pay-wait .pw-k{font-size:11px;letter-spacing:2px;text-transform:uppercase;font-weight:600;color:var(--muted)}
 .pay-wait .pw-v{font-family:var(--serif,Georgia,serif);font-size:30px;font-weight:600;color:var(--ok);margin-top:2px}
 .pay-wait .pw-m{font-size:12px;color:var(--muted);font-weight:600;margin-top:4px}
@@ -1602,7 +1604,7 @@ button.ap-s:hover{border-color:var(--primary-2);color:var(--primary)}
 .home-lux .bk-line.net.ok .bk-v{color:var(--ok)} .home-lux .bk-line.net.bad .bk-v{color:var(--bad)}
 
 /* what has not come in yet, kept firmly out of the sum */
-.home-lux .bk-owed{padding:13px 16px 15px;background:rgba(var(--shade-rgb),.02);border-top:1px dashed var(--line)}
+.home-lux .bk-owed{padding:13px 16px 15px;background:var(--card-tint);border-top:1px dashed var(--line)}
 .home-lux .bk-owed-t{font-size:10px;letter-spacing:1.4px;text-transform:uppercase;font-weight:600;
   color:var(--muted);margin-bottom:9px}
 .home-lux .bk-owed-r{display:flex;justify-content:space-between;align-items:baseline;gap:10px;
@@ -2040,7 +2042,7 @@ label{margin:12px 0 5px}
 .apps-top:empty,.apps-after:empty{display:none}
 .apps-top{margin-bottom:20px}
 .apps-after{margin-top:18px}
-/* the top card portal.js draws: a plain card with a status and one plum button */
+/* the top card portal.js draws: a plain card with a status and one primary button */
 .apps-day{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--r);padding:13px 15px;display:flex;align-items:center;
   justify-content:space-between;gap:12px;box-shadow:none;animation:rise .35s ease both}
 .apps-day .t{font-size:12px;color:var(--muted);font-weight:600}
@@ -2776,7 +2778,7 @@ label.cfg-step{margin-top:18px}
 .pf-hint{margin-top:6px}
 
 /* home: the check-in / your-dress card on top of the apps. A slim plain card:
-   an overline, the state (a dot says in or out) and one plum button. */
+   an overline, the state (a dot says in or out) and one primary button. */
 .home-top{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--r);padding:12px 12px 12px 16px;
   display:flex;justify-content:space-between;align-items:center;gap:10px;margin:0 0 16px;box-shadow:none;cursor:pointer}
 .home-top .ht-main{flex:1;min-width:0}
@@ -2791,7 +2793,7 @@ label.cfg-step{margin-top:18px}
 .home-top .ht-btn.done{cursor:default;background:var(--card);color:var(--ink);border:1.5px solid var(--ink)}
 .home-top .ht-btn:disabled{opacity:.6}
 .home-after{margin-top:12px}
-/* the team's bar: one 56 px line — the dot, the state, a small plum button */
+/* the team's bar: one 56 px line — the dot, the state, a small primary button */
 .home-top.slim{min-height:56px;padding:8px 8px 8px 16px}
 .home-top.slim .ht-v{font-size:15px}
 .home-top.slim .ht-btn{min-height:40px;padding:0 16px;border-radius:var(--r-ctl)}

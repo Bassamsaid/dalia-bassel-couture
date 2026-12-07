@@ -491,7 +491,7 @@ function gallery(media, opts = {}) {
          preload="metadata" ${m.poster ? `poster="${esc(mediaUrl(m.poster))}"` : ''}></video>
          <button class="gl-sound" onclick="glSound(this)" aria-label="Sound on">${ic('volume-x', 18)}</button></div>`
     // a picture that cannot load leaves a soft placeholder with the studio's
-    // sign (styles.css .gl-miss), not an empty lavender block that looks broken
+    // sign (styles.css .gl-miss), not an empty pale-pink block that looks broken
     : `<div class="gl-slide"><img class="gl-img" src="${esc(mediaUrl(m.file))}" alt=""
          onclick="lightbox(this.src)" onerror="glMiss(this)"/></div>`).join(''); // the image's own address: no file name is pasted into code
   return `<div class="gl" data-n="${list.length}">
@@ -808,7 +808,7 @@ async function boot() {
     navigator.serviceWorker.register('/sw.js').then((reg) => { try { reg.update(); } catch (e) {} }).catch(() => {});
   }
 }
-const APP_VERSION = 'v227';
+const APP_VERSION = 'v228';
 // manual escape hatch: clear caches + unregister SW + hard reload
 window.forceUpdate = async () => {
   try { if ('caches' in window) { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } } catch (e) {}

@@ -3,8 +3,8 @@
 
 /* Printed sheets open as a page of their own, without styles.css, and always on
    paper: they carry this fixed set of light colours (the light theme's values). */
-const PRINT_COLOURS = ':root{--paper:#fff;--ink:#1c1420;--ink-soft:#555;--sub:#777;--primary:#5b2a6e;'
-  + '--primary-ink:#4a2560;--cell-line:#ebe4ee;--cell-head:#f8f4f9;--note-bg:#faf8fa}';
+const PRINT_COLOURS = ':root{--paper:#fff;--ink:#360a20;--ink-soft:#5f3048;--sub:#734d60;--primary:#c2185b;'
+  + '--primary-ink:#9c1150;--cell-line:#f6dfe6;--cell-head:#fff2f5;--note-bg:#fdf8f7}';
 
 /* weekday chips for paid off-days (Egypt week: Sat first) */
 const WEEKDAYS_LABELS = [['saturday', 'Sat'], ['sunday', 'Sun'], ['monday', 'Mon'], ['tuesday', 'Tue'], ['wednesday', 'Wed'], ['thursday', 'Thu'], ['friday', 'Fri']];
@@ -2408,7 +2408,7 @@ function renderDaliaPost(p, admin) {
     const cover = single ? esc(mediaUrl(media[0].file)) : '';
     return `<div class="feed-post fp-hero">${single
       // the brand gradient lies under the photo: if the photo cannot load, the
-      // title sits on the gradient instead of on an empty lavender block
+      // title sits on the gradient instead of on an empty pale-pink block
       ? `<div class="hero-img" style="background-image:url('${cover}'),var(--grad)" onclick="lightbox(${jsq(mediaUrl(media[0].file))},${cap})"><div class="hero-ov">${heads}</div></div>`
       : `${imgTag}<div class="body">${heads}</div>`}<div class="body">${date}${txt}${tbl}${del}</div></div>`;
   }
@@ -5298,7 +5298,7 @@ window.adjustCover = (id) => {
   modal(`<h3>Adjust preview</h3>
     <p class="hint page-intro">Drag the photo to choose what the card shows.</p>
     <div id="acBox" style="position:relative;width:100%;max-width:280px;margin:0 auto;aspect-ratio:3/4;
-      border-radius:14px;overflow:hidden;background:#000;touch-action:none;cursor:grab">
+      border-radius:14px;overflow:hidden;background:var(--overlay);touch-action:none;cursor:grab">
       <img id="acImg" src="${esc(mediaUrl(d.cover_image))}" alt=""
         style="width:100%;height:100%;object-fit:cover;object-position:${sx}% ${sy}%;pointer-events:none;user-select:none" />
       <div id="acGrid" style="position:absolute;inset:0;pointer-events:none;opacity:.55;
