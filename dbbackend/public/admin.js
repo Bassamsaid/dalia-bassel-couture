@@ -1296,8 +1296,14 @@ PAGES.finance = async (c) => {
     const shownTotal = shown.reduce((a, p) => a + (p.amount || 0), 0);
     const kfLbl = kf === 'installment' ? 'Instalments' : kf === 'deposit' ? 'Deposits' : '';
     inner = kpis([[`Cash${kfLbl ? ' · ' + kfLbl : ''}`, money0(cashTotal), 'ok'], [`Transferred${kfLbl ? ' · ' + kfLbl : ''}`, money0(transferTotal), 'ok']]) +
-      chipsBar([['all', 'All types'], ['installment', 'Instalments'], ['deposit', 'Deposits']], kf, 'payKind') +
-      chipsBar([['all', `All · ${money0Text(cashTotal + transferTotal)}`], ['cash', 'Cash'], ['transfer', 'Transferred']], pf, 'payFilter') +
+      // what kind, and how it came — two questions, one line
+      // Short enough that all six sit on the phone at once: the total was on
+      // the two cards above and on the line below the list before it was on a
+      // chip as well, and "Bank" is the word every row in the list already uses.
+      chipsRow([
+        [[['all', 'All'], ['installment', 'Instalments'], ['deposit', 'Deposits']], kf, 'payKind'],
+        [[['all', 'Any'], ['cash', 'Cash'], ['transfer', 'Bank']], pf, 'payFilter'],
+      ]) +
       `<button class="btn list-add" onclick="addPayment()">＋ Record payment</button>
       <div class="t-label list-count">${shown.length} payment${shown.length === 1 ? '' : 's'}</div>
       <div class="card list">${shown.length ? shown.map((p) => listRow({

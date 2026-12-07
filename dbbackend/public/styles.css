@@ -2329,17 +2329,20 @@ details.more[open] .more-ic .ic-svg:last-child{display:block}
 
 /* ---------- 5 · Tabs are tabs, chips are filters ---------- */
 .dtab{height:40px;padding:0 12px;font-size:13px;font-weight:600;letter-spacing:0}
-.chip{position:relative;height:32px;padding:0 12px;border-radius:var(--r-pill);font-size:12.5px;font-weight:600;letter-spacing:0;
+.chip{position:relative;height:28px;padding:0 9px;border-radius:var(--r-pill);font-size:11.5px;font-weight:600;letter-spacing:0;
   border:1px solid var(--line);background:var(--card);color:var(--muted)}
-/* 32 px to the eye, 40 px to the finger */
-.chip::after{content:"";position:absolute;inset:-4px -3px}
+/* 28 px to the eye, 40 px to the finger: the row costs less height without
+   costing anyone the tap */
+.chip::after{content:"";position:absolute;inset:-6px -4px}
+/* a hairline between two questions sharing one row */
+.chip-sep{flex:0 0 1px;align-self:center;width:1px;height:16px;background:var(--line);margin:0 2px}
 .chip.active,.chip.on{background:var(--primary);color:var(--on-primary);border-color:var(--primary)}
 .chip-f{color:var(--primary);border-color:var(--primary-line)}
 .chip-f.has{background:var(--tint);border-color:var(--primary-2);color:var(--primary)}
 .chip .ct{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--primary);color:var(--on-primary);font-size:11px;
   font-weight:600;display:inline-grid;place-items:center;margin-inline-start:2px}
-.filters{gap:6px;padding:4px 3px;margin-bottom:8px;align-items:center}
-.home-lux .bk-chips .chip,.home-lux .books .work-tabs .chip{height:32px;padding:0 12px;font-size:12.5px;border-width:1px}
+.filters{gap:4px;padding:3px 2px;margin-bottom:6px;align-items:center}
+.home-lux .bk-chips .chip,.home-lux .books .work-tabs .chip{height:28px;padding:0 10px;font-size:11.5px;border-width:1px}
 
 /* ---------- 6 · One size for titles, figures and labels ---------- */
 .t-page,.page-title,.app-head-t{font-family:var(--serif);font-size:26px;font-weight:500;letter-spacing:0;color:var(--ink);line-height:32px}

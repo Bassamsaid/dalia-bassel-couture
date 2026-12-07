@@ -808,7 +808,7 @@ async function boot() {
     navigator.serviceWorker.register('/sw.js').then((reg) => { try { reg.update(); } catch (e) {} }).catch(() => {});
   }
 }
-const APP_VERSION = 'v230';
+const APP_VERSION = 'v231';
 // manual escape hatch: clear caches + unregister SW + hard reload
 window.forceUpdate = async () => {
   try { if ('caches' in window) { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } } catch (e) {}
@@ -1621,6 +1621,14 @@ function tabsBar(tabs, current, fn, cls) {
    as tabsBar; items = [[key, label], …]. */
 function chipsBar(items, current, fn, cls) {
   return `<div class="filters${cls ? ' ' + esc(cls) : ''}">${items.map(([k, l]) => `<button type="button" class="chip${k === current ? ' active' : ''}" aria-pressed="${k === current}" onclick="${fn}(${jsq(k)})">${esc(l)}</button>`).join('')}</div>`;
+}
+/* Several questions along one line, with a hairline between them. Two rows of
+   chips cost a phone more height than the answers are worth, and the row
+   scrolls sideways if the answers do not fit. */
+function chipsRow(groups) {
+  const one = ([items, current, fn]) => items.map(([k, l]) =>
+    `<button type="button" class="chip${k === current ? ' active' : ''}" aria-pressed="${k === current}" onclick="${fn}(${jsq(k)})">${esc(l)}</button>`).join('');
+  return `<div class="filters">${groups.filter(Boolean).map(one).join('<span class="chip-sep" aria-hidden="true"></span>')}</div>`;
 }
 /* The one "⚙ Filter" chip that opens a sheet of the less used choices; it
    shows how many are switched on, and looks chosen while any is. */
