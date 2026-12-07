@@ -808,7 +808,7 @@ async function boot() {
     navigator.serviceWorker.register('/sw.js').then((reg) => { try { reg.update(); } catch (e) {} }).catch(() => {});
   }
 }
-const APP_VERSION = 'v232';
+const APP_VERSION = 'v233';
 // manual escape hatch: clear caches + unregister SW + hard reload
 window.forceUpdate = async () => {
   try { if ('caches' in window) { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } } catch (e) {}
@@ -2233,7 +2233,7 @@ function homeGreeting() {
 /* A home section's head: an overline on the left, a quiet note on the right
    ("TODAY   Sun 6 Dec", "APPS"). */
 function homeHead(label, right) {
-  return `<div class="home-h"><span class="t-label">${esc(label)}</span><span class="home-rule" aria-hidden="true"></span>${right ? `<span class="home-h-r">${esc(right)}</span>` : ''}</div>`;
+  return `<div class="home-h"><span class="t-label">${esc(label)}</span>${right ? `<span class="home-h-r">${esc(right)}</span>` : ''}</div>`;
 }
 window.homeHead = homeHead;
 /* "Sun 6 Dec", in the studio's day */
@@ -2268,7 +2268,6 @@ PAGES.apps = async (c) => {
       ${team ? '<section id="appsToday" class="apps-today" aria-label="Today"></section>' : ''}
       ${apps.length ? `${homeHead('Apps')}<div class="apps-grid">${tiles}</div>` : empty('Nothing here for you yet', 'grid-2x2')}
       <div id="appsAfter" class="apps-after"></div>
-      <div class="apps-foot" aria-hidden="true"><span class="apps-foot-r"></span><span class="apps-foot-t">Dalia Bassel Couture</span></div>
     </div>`;
   const jobs = [loadHomeBadges(c).then(() => lowStockBadge(c))];
   // Today: built only from the lists this person's own screens already read
