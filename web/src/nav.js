@@ -1,8 +1,10 @@
 /* The four buttons along the bottom, the same four the app in service shows:
    Apps · Check in (or her dresses, or the feed) · Messages · Me. Kept in step
    with bottomItems() in public/app.js, so going from one app to the other never
-   moves a button from under her thumb. Every one but Check in is still answered
-   by the app in service, which is what `legacy` marks. */
+   moves a button from under her thumb. The third of each is the name of its
+   line icon in the one icon set (ICONS in public/app.js), the same icon there.
+   Every one but Check in is still answered by the app in service, which is
+   what `legacy` marks. */
 const TEAM = ['admin', 'manager', 'staff'];
 export const isTeam = (user) => !!user && TEAM.includes(user.role);
 
@@ -36,20 +38,20 @@ function allowed(user, page) {
 export function bottomItems(user) {
   const r = user && user.role;
   const team = isTeam(user);
-  const second = team ? ['mycheck', 'Check in', '🕒']
-    : r === 'trainee' ? ['myattendance', 'Check in', '🕒', { legacy: true }]
-      : r === 'customer' ? ['mydresses', 'My dresses', '👗', { legacy: true }]
-        : ['feed', 'Feed', '✦', { legacy: true }];
+  const second = team ? ['mycheck', 'Check in', 'clock']
+    : r === 'trainee' ? ['myattendance', 'Check in', 'clock', { legacy: true }]
+      : r === 'customer' ? ['mydresses', 'My dresses', 'dress', { legacy: true }]
+        : ['feed', 'Feed', 'sparkles', { legacy: true }];
   // Messages goes by her right, not her role, as appLabel()/goAlias() do: the
   // inbox for whoever may read it (View or more), Help — and called Help — for
   // whoever has only her own conversation, and no button at all for nobody.
   const inbox = can(user, 'messages', 'view');
   const help = can(user, 'messages', 'own');
   const items = [
-    ['apps', 'Apps', '⊞', { legacy: true }],
+    ['apps', 'Apps', 'grid-2x2', { legacy: true }],
     second,
-    [inbox ? 'chats' : 'help', inbox ? 'Messages' : 'Help', '💬', { legacy: true }],
-    [team ? 'me' : 'profile', 'Me', '👤', { legacy: true }],
+    [inbox ? 'chats' : 'help', inbox ? 'Messages' : 'Help', 'message-circle', { legacy: true }],
+    [team ? 'me' : 'profile', 'Me', 'user', { legacy: true }],
   ];
   return items.filter(([k]) => k === 'apps' || k === 'profile'
     || (k === 'chats' ? inbox : k === 'help' ? help : allowed(user, k)));

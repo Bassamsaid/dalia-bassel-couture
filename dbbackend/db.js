@@ -906,6 +906,65 @@ const ready = (async () => {
   await tryExec('ALTER TABLE dress_hours ADD COLUMN rate REAL');
   await tryExec('CREATE INDEX IF NOT EXISTS idx_dress_hours_dress ON dress_hours(dress_id)');
   await tryExec('CREATE INDEX IF NOT EXISTS idx_dress_hours_user_date ON dress_hours(user_id, date)');
+  // Stock: a shelf between the shop and the dress (accounting in server.js,
+  // section STOCK). stock_items carries a cache of qty/value so one row can be
+  // locked and tested when stock goes out; the truth is the moves, which are
+  // never edited or deleted (a mistake is reversed by an 'undo' move).
+  await tryExec(`CREATE TABLE IF NOT EXISTS stock_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    variant TEXT,
+    category TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    warn_level REAL,
+    photo TEXT,
+    note TEXT,
+    qty REAL NOT NULL DEFAULT 0,
+    value REAL NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_by INTEGER,
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT
+  )`);
+  // kind: opening · in · use · adjust · undo. qty and value are signed (+ into
+  // stock, − out); a use's cost to its dress is −value, priced at the item's
+  // weighted average at that moment and stored here, so later buys never
+  // rewrite what an earlier dress cost.
+  await tryExec(`CREATE TABLE IF NOT EXISTS stock_moves (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    qty REAL NOT NULL,
+    value REAL NOT NULL,
+    unit_cost REAL,
+    qty_after REAL,
+    value_after REAL,
+    dress_id INTEGER,
+    purchase_line_id INTEGER,
+    reason TEXT,
+    note TEXT,
+    date TEXT NOT NULL,
+    day TEXT NOT NULL,
+    undo_of INTEGER,
+    undone_by_move INTEGER,
+    undone_at TEXT,
+    undone_by INTEGER,
+    created_by INTEGER NOT NULL,
+    created_at TEXT DEFAULT (datetime('now'))
+  )`);
+  await tryExec('CREATE INDEX IF NOT EXISTS idx_stock_moves_item ON stock_moves(item_id, id)');
+  await tryExec('CREATE INDEX IF NOT EXISTS idx_stock_moves_dress ON stock_moves(dress_id)');
+  await tryExec('CREATE INDEX IF NOT EXISTS idx_stock_moves_line ON stock_moves(purchase_line_id)');
+  await tryExec('CREATE INDEX IF NOT EXISTS idx_stock_moves_kind ON stock_moves(kind)');
+  // one live opening count per item
+  await tryExec("CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_opening ON stock_moves(item_id) WHERE kind='opening' AND undone_by_move IS NULL");
+  // A purchase line that went "To stock" (NULL on every older line, which
+  // therefore stays exactly as it was). amount = qty × unit_price, worked out
+  // by the server, so every existing sum of amount still includes it.
+  await tryExec('ALTER TABLE purchase_lines ADD COLUMN stock_item_id INTEGER');
+  await tryExec('ALTER TABLE purchase_lines ADD COLUMN qty REAL');
+  await tryExec('ALTER TABLE purchase_lines ADD COLUMN unit_price REAL');
+  await tryExec('ALTER TABLE purchase_lines ADD COLUMN stock_move_id INTEGER');
   // email_verified = she has shown the email is hers: she opened an invite link
   // sent to it, or signed in with a code mailed to it. Signing up only types an
   // address, so a dress is never handed to an account on that alone.

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { GET, POST, DEL, today, toast, fmtDay, plainError } from './api.js';
 import { fmtDur } from './shiftRules.js';
+import { Empty, ErrorBlock, IconBtn, ListRow } from './ui.jsx';
 
 /* Log hours, in React: the same small box the current app opens (which dress,
    how long, what she did, this week's entries) with the same markup and class
@@ -84,7 +85,7 @@ export default function LogHours({ user, cfg, list, prefillMinutes, fromCheckout
     <div className="modal-back" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="modal has-foot" role="dialog" aria-modal="true">
         <div className="sheet-head">
-          <h3>🕒 Log my hours</h3>
+          <h3>Log my hours</h3>
           <button type="button" className="icon-btn close" onClick={onClose} aria-label="Close" title="Close">✕</button>
         </div>
         {fromCheckout && <p className="hint modal-intro">Which dress did you work on today, and for how long? You can skip this.</p>}
@@ -93,7 +94,7 @@ export default function LogHours({ user, cfg, list, prefillMinutes, fromCheckout
           <div className="dpick">
             <select id="lh_dress" value={dress} onChange={(e) => setDress(e.target.value)}>
               <option value="">— Which dress? —</option>
-              {dresses.map((d) => <option key={d.id} value={String(d.id)}>👗 {d.label || 'Dress #' + d.id}</option>)}
+              {dresses.map((d) => <option key={d.id} value={String(d.id)}>{d.label || 'Dress #' + d.id}</option>)}
             </select>
           </div>
           <label htmlFor="lh_date">Day</label>
@@ -115,38 +116,24 @@ export default function LogHours({ user, cfg, list, prefillMinutes, fromCheckout
           <div className="t-label lh-wk-t">This week</div>
           <div id="lh_week">
             {week === null ? <div className="spinner" />
-              : weekErr ? (
-                <div className="load-error" role="alert">
-                  <span className="le-ic" aria-hidden="true">⚠️</span>
-                  <span className="le-t">{plainError(weekErr)}</span>
-                  <button type="button" className="btn sec sm" onClick={() => { setWeek(null); loadWeek(); }}>Try again</button>
-                </div>
-              ) : week.length ? (
-                <>
-                  <div className="card lh-week">
-                    {week.map((r) => (
-                      <div className="list-row" key={r.id}>
-                        <span className="lr-pic" aria-hidden="true">🧵</span>
-                        <div className="lr-main">
-                          <div className="lr-t">{r.dress_label || 'Dress #' + r.dress_id}</div>
-                          <div className="lr-d">{fmtDay(r.date)}{r.note ? ' · ' + r.note : ''}</div>
-                        </div>
-                        <div className="lr-amt">{hm(r.minutes)}</div>
-                        {r.can_delete && (
-                          <button type="button" className="icon-btn plain danger" onClick={() => del(r.id)}
-                            aria-label="Take these hours off" title="Take these hours off">🗑</button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                  <div className="hint lh-tot">{hm(total)} in all</div>
-                </>
-              ) : (
-                <div className="empty sm">
-                  <div className="em" aria-hidden="true">🧵</div>
-                  <b className="empty-h">Nothing logged this week yet</b>
-                </div>
-              )}
+              : weekErr ? <ErrorBlock error={weekErr} onRetry={() => { setWeek(null); loadWeek(); }} />
+                : week.length ? (
+                  <>
+                    {/* one row each, as lhRowsHtml() draws it: the dress, the day as
+                        "8 Oct" and the note, the time on the right, and a bin only
+                        where it may be taken off */}
+                    <div className="card lh-week">
+                      {week.map((r) => (
+                        <ListRow key={r.id} icon="spool"
+                          title={String(r.dress_label || 'Dress #' + r.dress_id).replace(/\b(\d{4}-\d{2}-\d{2})\b/g, (m) => fmtDay(m))}
+                          sub={fmtDay(r.date) + (r.note ? ' · ' + r.note : '')}
+                          amount={hm(r.minutes)}
+                          end={r.can_delete ? <IconBtn icon="trash" label="Take these hours off" cls="plain danger" onClick={() => del(r.id)} /> : null} />
+                      ))}
+                    </div>
+                    <div className="hint lh-tot">{hm(total)} in all</div>
+                  </>
+                ) : <Empty msg="Nothing logged this week yet" icon="spool" sm />}
           </div>
           <div className="sheet-foot">
             {fromCheckout && <button type="button" className="btn sec" onClick={onClose}>Skip</button>}

@@ -10,7 +10,7 @@ PAGES.profile = async (c) => {
   c.innerHTML = title('My profile', '') + `
     <div class="card pf-card">
       <div id="pfBigAv" class="pf-big-av">${u.avatar ? `<img src="${esc(mediaUrl(u.avatar))}" alt=""/>` : esc(initials(u.name))}</div>
-      <button class="btn ghost sm" onclick="changeAvatar()">📷 Change photo</button>
+      <button class="btn ghost sm" onclick="changeAvatar()">${ic('camera', 16, 'ic-lead')}Change photo</button>
       <div class="pf-name serif">${esc(u.name)}</div>
       <div class="muted">${roleLabel(u.role)}${u.email ? ' · ' + esc(u.email) : ''}</div>
     </div>
@@ -45,7 +45,7 @@ window.renderPasskeys = async () => {
   const list = document.getElementById('pkList');
   if (!list) return;
   list.innerHTML = keys.map((k) => listRow({
-    icon: k.usable_here ? '🔑' : '⚠️',
+    icon: k.usable_here ? 'key' : 'alert',
     title: k.label || 'A device',
     sub: esc(k.usable_here
       ? (k.last_used ? 'Last used ' + fmtDay(k.last_used) : 'Not used yet')
@@ -98,11 +98,10 @@ PAGES.home = async (c) => {
    card under the icons: the next task due, or a payment coming up — read from
    the same lists their own screens use, never more than three requests in all.
    Never throws: anything going wrong just leaves the card out. */
-/* The card's look lives in styles.css (.home-top, .ht-*), on the palette's own
-   gradient, radius and shadow — it used to be typed out here as inline styles
-   with a purple that was not quite the palette's. Its button is a plain white
-   pill, not the big check-in ring squashed back down to a pill. */
-function _homeCheckCard(att, label) {
+/* The card's look lives in styles.css (.home-top, .ht-*): a slim plain card,
+   a dot that says in or out, and one plum button — not the big check-in ring
+   squashed back down to a pill. */
+function _homeCheckCard(att, label, slim) {
   window._myAtt = att;          // what doAttCheck and fixMyDay read
   const rec = att.find((a) => a.date === today());
   const st = (!rec || !rec.check_in) ? 'out' : (!rec.check_out ? 'in' : 'done');
@@ -111,11 +110,14 @@ function _homeCheckCard(att, label) {
       : `${esc(rec.check_in)} – ${esc(rec.check_out)} · ${fmtDur(attMins(rec.check_in, rec.check_out))}`;
   const m = rec && rec.check_in ? dayMarks(rec) : null;
   const sub = m && m.late && st === 'in' ? `<div class="ht-s">Came in ${fmtDur(m.late)} late</div>` : '';
-  const btn = st === 'done' ? '<span class="ht-btn done">Done ✓</span>'
+  const btn = st === 'done' ? `<span class="ht-btn done">${ic('check', 16)}Done</span>`
     : `<button type="button" class="ht-btn home-ck" onclick="event.stopPropagation();doAttCheck()">${st === 'out' ? 'Check in' : 'Check out'}</button>`;
   const page = _isTeam(state.user.role) ? 'mycheck' : 'myattendance';
-  return `<div class="home-top home-day" role="button" tabindex="0" onclick="go(${jsq(page)})">
-    <div class="ht-main"><div class="ht-l">${esc(label)}</div><div class="ht-v">${value}</div>${sub}</div>${btn}</div>`;
+  // the dot in front of the state: amber until she is in, green once she is
+  // slim (the team): one 56 px bar, the state and the button, no overline —
+  // the worklist under it is what the team's home is for
+  return `<div class="home-top home-day is-${st}${slim ? ' slim' : ''}" role="button" tabindex="0" onclick="go(${jsq(page)})">
+    <div class="ht-main">${slim ? '' : `<div class="ht-l">${esc(label)}</div>`}<div class="ht-v">${value}</div>${sub}</div>${btn}</div>`;
 }
 /* the small cards under the student's icons: one list row each, so they read
    like every other row (icon, line, line under it, ›) */
@@ -129,32 +131,25 @@ window.homeTopCard = async (c) => {
     const u = state.user;
     if (!u) return '';
     const r = u.role;
-    if (r === 'visitor') return '';
+    // a visitor: the atelier's photograph and the two ways in
+    if (r === 'visitor') return await _homeLookbook(true);
     if (_isTeam(r)) {
-      // home_staff has no right of its own (always allowed), so only mycheck decides
-      if (!pageAllowed('mycheck')) return '';
+      // home_staff has no right of its own (always allowed), so only mycheck
+      // decides; Dalia herself keeps no hours, so her home has no check-in bar
+      // (the Check in tab is still there for her)
+      if (r === 'admin' || !pageAllowed('mycheck')) return '';
       const att = await GET('/api/attendance?mine=1');
-      return _homeCheckCard(att, 'Your day');
+      return _homeCheckCard(att, 'Your day', true);
     }
     if (_isClientRole(r)) {
-      if (!pageAllowed('mydresses')) return '';
+      if (!pageAllowed('mydresses')) return await _homeLookbook(false);
       const dresses = await GET('/api/dresses');
       window._custDresses = dresses;
       const open = dresses.filter((d) => d.status !== 'delivered');
       const d = open[0] || dresses[0];
-      if (!d) return '';
-      const stEn = { open: 'In preparation', in_progress: 'In progress', delivered: 'Ready' };
-      const now = today();
-      const next = (d.fittings || []).filter((f) => !f.done && String(f.fitting_date).slice(0, 10) >= now)
-        .sort((a, b) => String(a.fitting_date).localeCompare(String(b.fitting_date)))[0];
-      const bits = [next ? 'Next fitting ' + esc(fmtDay(next.fitting_date)) : (stEn[d.status] || esc(d.status || ''))];
-      if (!next && d.delivery_date && d.status !== 'delivered') bits.push('due ' + esc(fmtDay(d.delivery_date)));
-      if (d.unread) bits.push(`${Number(d.unread)} new update${d.unread === 1 ? '' : 's'}`);
-      const more = open.length > 1 ? ` · ${open.length} dresses` : '';
-      return `<div class="home-top home-dress" role="button" tabindex="0" onclick="window._openDressAfter=${Number(d.id)};go('mydresses')">
-        <div class="ht-main"><div class="ht-l">👗 Your dress${more}</div><div class="ht-v">${esc(d.customer_name || 'My dress')}</div>
-        <div class="ht-s">${bits.filter(Boolean).join(' · ')}</div></div>
-        <span class="ht-btn">Open</span></div>`;
+      // no dress yet: the atelier's photograph, as a visitor sees it
+      if (!d) return await _homeLookbook(false);
+      return _homeDressCard(d, open.length);
     }
     // students: today's class, then one small line under the icons
     const canAtt = pageAllowed('myattendance');
@@ -175,12 +170,12 @@ window.homeTopCard = async (c) => {
     const due = pending[0];
     // how many are waiting, not only the next one: the old home said "N still to hand in"
     const more = pending.length > 1 ? ` · ${pending.length} still to hand in` : '';
-    if (due) after.push(_homeSmallCard('📝', (due.due_date ? 'Task due ' + esc(fmtDay(due.due_date)) : 'Task to hand in') + more, esc(due.title || ''), "go('homework')"));
+    if (due) after.push(_homeSmallCard('file-text', (due.due_date ? 'Task due ' + esc(fmtDay(due.due_date)) : 'Task to hand in') + more, esc(due.title || ''), "go('homework')"));
     const newQuiz = withQuiz ? (third || []).filter((q) => !q.my_attempt).length : 0;
-    if (newQuiz) after.push(_homeSmallCard('📝', `${newQuiz} new quiz${newQuiz === 1 ? '' : 'zes'}`, 'Waiting for you', "go('quizzes')"));
+    if (newQuiz) after.push(_homeSmallCard('file-text', `${newQuiz} new quiz${newQuiz === 1 ? '' : 'zes'}`, 'Waiting for you', "go('quizzes')"));
     const owe = (rem || []).filter((x) => !x.done)
       .sort((a, b) => String(a.due_date || '').localeCompare(String(b.due_date || '')))[0];
-    if (owe) after.push(_homeSmallCard('💳', 'Payment due ' + esc(fmtDay(owe.due_date)), money(owe.amount) + (owe.note ? ' · ' + esc(owe.note) : ''), "go('mypay')"));
+    if (owe) after.push(_homeSmallCard('credit-card', 'Payment due ' + esc(fmtDay(owe.due_date)), money(owe.amount) + (owe.note ? ' · ' + esc(owe.note) : ''), "go('mypay')"));
     window._homeAfter = after.join('');
     // the card goes above the icons, the small lines under them (PAGES.apps
     // puts `after` into #appsAfter)
@@ -189,6 +184,171 @@ window.homeTopCard = async (c) => {
     return '';
   }
 };
+/* ---- a client's dress, as a photograph ----
+   Her own dress (the record her My dresses screen already reads): the cover
+   picture 4:5 with what she wants to know laid over its foot — where it is,
+   the next fitting (or the day it is ready) and what is left to pay. */
+const _HOME_DRESS_ST = { open: 'In preparation', in_progress: 'In progress', delivered: 'Ready' };
+// a focus point is only ever "x% y%" (the server keeps it that way)
+const _focus = (v, dflt) => (/^\d{1,3}(\.\d+)?% \d{1,3}(\.\d+)?%$/.test(String(v || '')) ? String(v) : dflt);
+function _homeDressCard(d, openCount) {
+  const now = today();
+  const next = (d.fittings || []).filter((f) => !f.done && String(f.fitting_date).slice(0, 10) >= now)
+    .sort((a, b) => String(a.fitting_date).localeCompare(String(b.fitting_date)))[0];
+  const bal = d.remaining != null ? Number(d.remaining) : (d.price != null ? Math.max(0, (d.price || 0) - (d.paid || 0)) : null);
+  const file = d.cover_image || ((d.images || [])[0] || {}).image;
+  const img = file ? `<img src="${esc(mediaUrl(file))}" alt="" style="object-position:${_focus(d.cover_pos, 'center 20%')}" loading="lazy" decoding="async">`
+    : `<div class="ph-none">${ic('dress', 48)}</div>`;
+  const facts = [
+    next ? `<div><small>Next fitting</small><b>${esc(fmtDay(next.fitting_date))}</b></div>`
+      : (d.delivery_date && d.status !== 'delivered' ? `<div><small>Ready by</small><b>${esc(fmtDay(d.delivery_date))}</b></div>` : ''),
+    bal != null && (d.price || bal) ? `<div><small>Balance</small><b>${bal > 0 ? money0(bal) : `${ic('check', 16, 'ic-lead')}Paid`}</b></div>` : '',
+  ].filter(Boolean).join('');
+  const st = (_HOME_DRESS_ST[d.status] || String(d.status || '').replace(/_/g, ' '))
+    + (d.unread ? ` · ${Number(d.unread)} new` : '');
+  return `<div class="photo-card" role="button" tabindex="0" aria-label="Open your dress" onclick="window._openDressAfter=${Number(d.id)};go('mydresses')">${img}
+      <div class="pc-over"><span class="pc-st">${esc(st)}</span>
+        <div class="pc-t">${openCount > 1 ? `Your dresses (${Number(openCount)})` : 'Your dress'}</div>
+        ${facts ? `<div class="pc-facts">${facts}</div>` : ''}</div></div>
+    ${pageAllowed('help') ? `<div class="pc-acts"><button type="button" class="btn sec" onclick="go('help')">Message the atelier</button></div>` : ''}`;
+}
+window.homeDressCard = _homeDressCard;
+
+/* ---- the atelier's photograph (visitors, and clients with no dress yet) ----
+   The About page's picture first: Dalia chose it and saved where its focus
+   is. Only when there is none, the newest picture in the Feed (when she may
+   open the Feed). Two buttons under it start the right enquiry straight away. */
+async function _homeLookbook(visitor) {
+  const canFeed = pageAllowed('dalia');
+  const [about, posts] = await Promise.all([
+    GET('/api/about').catch(() => null),
+    canFeed ? GET('/api/dalia').catch(() => []) : [],
+  ]);
+  let file = about && (about.home_image || about.image), pos = 'center 30%';
+  if (file && about.img_pos) {
+    const m = String(about.img_pos).trim().match(/^(\d{1,3}(?:\.\d+)?)%?\s+(\d{1,3}(?:\.\d+)?)%?$/);
+    if (m) pos = `${Math.min(100, Number(m[1])).toFixed(1)}% ${Math.min(100, Number(m[2])).toFixed(1)}%`;
+  }
+  if (!file) {
+    for (const p of posts || []) {
+      const x = (p.media || []).find((y) => y.kind === 'image' && y.file);
+      file = (x && x.file) || p.image;
+      if (file) break;
+    }
+  }
+  const open = canFeed ? "go('dalia')" : pageAllowed('about') ? "go('about')" : '';
+  const img = file ? `<img src="${esc(mediaUrl(file))}" alt="From the atelier" style="object-position:${pos}" decoding="async">`
+    : `<div class="ph-none">${ic('sparkles', 48)}</div>`;
+  const help = pageAllowed('help');
+  const acts = help ? `<div class="pc-acts">
+      <button type="button" class="btn" onclick="askStudio('dress')">Book a consultation</button>
+      ${visitor ? `<button type="button" class="btn sec" onclick="askStudio('course')">Join the next round</button>`
+        : `<button type="button" class="btn sec" onclick="go('help')">Message the atelier</button>`}</div>` : '';
+  return `<div class="photo-card bleed"${open ? ` role="button" tabindex="0" onclick="${open}"` : ''}>${img}
+      <div class="pc-over"><span class="pc-st">From the atelier</span><div class="pc-t">Dalia Bassel</div>
+        <div class="pc-sub">Haute couture and a design academy · Cairo</div></div></div>${acts}`;
+}
+
+/* ============ TODAY: the team's worklist on the home screen ============
+   What needs her today, each row one tap from the screen that deals with it.
+   Built only from lists this person's own screens already read, each asked
+   for only when she may open that screen — so it never shows a figure or a
+   name she could not see today:
+     attendance requests to decide   /api/attendance-requests  (attreqs: HR approve)
+     chats waiting for the studio    /api/chats, the inbox     (chats: messages view)
+     overdue / due-soon dresses      /api/dresses              (dresses or mydresses)
+     left to collect                 the same dresses          (owed: approve + money)
+     materials running low           /api/stock/low            (stock: dresses or purchases view)
+   A staff member gets her own dresses and the next date instead of the money.
+   At most five rows; when nothing waits, one calm line. */
+const _dayMs = 86400000;
+const _isoDay = (s) => String(s || '').slice(0, 10);
+const _daysBetween = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / _dayMs);
+const _addDays = (s, n) => new Date(Date.parse(s + 'T00:00:00Z') + n * _dayMs).toISOString().slice(0, 10);
+const _plural = (n, one, many) => `${Number(n)} ${n === 1 ? one : (many || one + 's')}`;
+// the icon in its small tile at the start of a row (red for something late)
+const _todayIc = (name, bad) => `<span class="lr-pic${bad ? ' is-bad' : ''}" aria-hidden="true">${ic(name, 20)}</span>`;
+// a dress by its client's name, which only reaches someone allowed to know it;
+// otherwise by its number, as her dress list shows it
+const _dressWho = (d) => (d.customer_name ? `<bdi>${esc(String(d.customer_name).replace(/\s*-\s*$/, ''))}</bdi>` : `Dress #${Number(d.id)}`);
+const _dressFirst = (d) => (d.customer_name ? `<bdi>${esc(String(d.customer_name).trim().split(/\s+/)[0])}</bdi>` : `#${Number(d.id)}`);
+window.homeToday = async () => {
+  const u = state.user;
+  if (!u || !_isTeam(u.role)) return '';
+  const dressPage = pageAllowed('dresses') ? 'dresses' : pageAllowed('mydresses') ? 'mydresses' : '';
+  let failed = 0;
+  const get = (url) => GET(url).catch(() => { failed++; return null; });
+  const [dresses, reqs, chats, lowRow] = await Promise.all([
+    dressPage ? get('/api/dresses') : null,
+    pageAllowed('attreqs') ? get('/api/attendance-requests') : null,
+    pageAllowed('chats') ? get('/api/chats') : null,
+    // materials under their warning level (stock.js): '' when none is low
+    pageAllowed('stock') && typeof window.lowStockTodayRow === 'function' ? window.lowStockTodayRow().catch(() => '') : '',
+  ]);
+  const rows = [];
+  const now = today();
+  // 1. forgotten check-ins and check-outs waiting for her decision
+  const pend = Array.isArray(reqs) ? reqs.filter((x) => x.status === 'pending').length : 0;
+  if (pend) rows.push(listRow({ avatar: _todayIc('clock'), title: `${_plural(pend, 'attendance request')} to approve`,
+    sub: 'Forgotten check-ins and check-outs', onclick: "go('attreqs')" }));
+  // 2. the studio's inbox: a thread is waiting when the client wrote last or
+  //    something in it is unread (only the inbox view says who wrote last)
+  const threads = chats && chats.studio && Array.isArray(chats.threads) ? chats.threads : [];
+  const waiting = threads.filter((t) => t.status !== 'closed' && ((t.unread || 0) > 0 || (t.last_body != null && !Number(t.last_from_studio))));
+  if (waiting.length) {
+    const unread = waiting.reduce((a, t) => a + (Number(t.unread) || 0), 0);
+    rows.push(listRow({ avatar: _todayIc('message-circle'), title: `${_plural(waiting.length, 'chat')} waiting for a reply`,
+      sub: unread ? `${_plural(unread, 'new message')}` : 'The client wrote last', onclick: "go('chats')" }));
+  }
+  // 3. dresses: late first, then what is due in the next two weeks
+  const all = Array.isArray(dresses) ? dresses : [];
+  const staff = u.role === 'staff';
+  const mine = all.filter((d) => d.assigned_to === u.id);
+  const pool = staff && mine.length ? mine : all;
+  const openD = pool.filter((d) => d.status !== 'delivered');
+  const dated = openD.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(_isoDay(d.delivery_date)))
+    .sort((a, b) => _isoDay(a.delivery_date).localeCompare(_isoDay(b.delivery_date)));
+  const over = dated.filter((d) => _isoDay(d.delivery_date) < now);
+  const go1 = dressPage ? (d) => (dressPage === 'dresses' && pageAllowed('dress') ? `openDress(${Number(d.id)})` : `window._openDressAfter=${Number(d.id)};go('mydresses')`) : () => '';
+  const goList = dressPage ? `go(${jsq(dressPage)})` : '';
+  // one or two late dresses each get a row; more than two: the latest one,
+  // then one row for the rest
+  over.slice(0, over.length > 2 ? 1 : 2).forEach((d) => {
+    const n = _daysBetween(_isoDay(d.delivery_date), now);
+    rows.push(listRow({ avatar: _todayIc('alert', true), titleHtml: `Overdue · ${_dressWho(d)}`,
+      sub: `Was due ${esc(fmtDay(d.delivery_date))}${d.assignee_name && !staff ? ` · <bdi>${esc(String(d.assignee_name).trim().split(/\s+/)[0])}</bdi>` : ''}`,
+      end: pillHtml(`${_plural(n, 'day')} late`, 'bad'), onclick: go1(d) }));
+  });
+  if (over.length > 2) rows.push(listRow({ avatar: _todayIc('alert', true), title: `${over.length - 1} more dresses overdue`,
+    sub: over.slice(1, 4).map(_dressWho).join(' · '), onclick: goList }));
+  const soonEnd = _addDays(now, 13);
+  const soon = dated.filter((d) => _isoDay(d.delivery_date) >= now && _isoDay(d.delivery_date) <= soonEnd);
+  if (staff) {
+    // her own work: how many, and the next date
+    const next = dated.find((d) => _isoDay(d.delivery_date) >= now);
+    rows.push(listRow({ avatar: _todayIc('dress'), title: `${mine.length ? 'My dresses' : 'Open dresses'} (${openD.length})`,
+      sub: next ? `Next due ${esc(fmtDay(next.delivery_date))}` : 'No delivery dates coming up', onclick: goList }));
+  } else if (soon.length) {
+    rows.push(listRow({ avatar: _todayIc('calendar'), title: `${soon.length} dress${soon.length === 1 ? '' : 'es'} due in 2 weeks`,
+      sub: soon.slice(0, 3).map((d) => `${_dressFirst(d)} <b>${esc(fmtDay(d.delivery_date))}</b>`).join(' · '), onclick: goList }));
+  }
+  // 4. materials running low: one row, the first few by name, opens Stock
+  if (lowRow) rows.push(lowRow);
+  // 5. money still to come in — only for whoever opens the Owed screen
+  if (!staff && pageAllowed('owed') && typeof dressRows === 'function') {
+    const owing = dressRows(all).filter((d) => d.due > 0);
+    const due = owing.reduce((a, d) => a + d.due, 0);
+    if (due > 0) rows.push(listRow({ avatar: _todayIc('wallet'), title: 'Left to collect',
+      sub: `${_plural(owing.length, 'client')} with a balance`, amount: money0(due), onclick: "go('owed')" }));
+  }
+  let body;
+  if (rows.length) body = `<div class="card list">${rows.slice(0, 5).join('')}</div>`;
+  // nothing could be read: say so, never "nothing waiting"
+  else if (failed) body = errorBlock('Could not load what is waiting today.', 'go(state.page)');
+  else body = `<div class="card today-calm">${empty('Nothing waiting', 'check', { sm: true, hint: 'Have a good day.' })}</div>`;
+  return homeHead('Today', homeDateShort()) + body;
+};
+
 /* the extra cards for under the icons (students only); call after homeTopCard */
 window.homeAfterCards = () => window._homeAfter || '';
 
@@ -202,23 +362,23 @@ PAGES.home_trainee = async (c) => {
   const paid = pay.reduce((a, p) => a + (p.amount || 0), 0);
   const pendingHw = hw.filter((h) => !h.my_submission).length;
   const newQuiz = quizzes.filter((q) => !q.my_attempt).length;
-  c.innerHTML = luxBackdrop() + dressWatermark() + '<div class="home-lux">' + title(`Welcome, ${u.name}`, '') + `
+  c.innerHTML = dressWatermark() + '<div class="home-lux">' + title(`Welcome, ${u.name}`, '') + `
     <div class="card">
       <div class="sec-title">Your round</div>
       ${round ? `<div class="t-card">${esc(round.name)}${round.number ? ' · Round ' + esc(round.number) : ''}</div>
         <div class="sub muted">${[round.start_date ? 'Starts ' + esc(fmtDay(round.start_date)) : '', round.description ? esc(round.description) : ''].filter(Boolean).join(' · ')}</div>`
-    : empty('Not enrolled in a round yet', '🗓', { sm: true })}
+    : empty('Not enrolled in a round yet', 'calendar', { sm: true })}
     </div>
     <div class="sec-title">Your academy</div>
     ${navList([
-      ['myattendance', '🕒', 'Attendance', 'Check in & out'],
-      ['courses', '🎬', 'Courses', round ? esc(round.name) : 'No round yet'],
-      ['homework', '✎', 'Tasks', pendingHw ? `${big(pendingHw)} still to hand in` : 'All handed in'],
-      ['quizzes', '📝', 'Quizzes', newQuiz ? `${big(newQuiz)} new` : 'Nothing new'],
-      ['notes', '📌', 'Notes', `${big(notes.length)} notes`],
-      ['mypay', '💳', 'Account', `${big(moneyText(paid))} paid`],
-      ['help', '💬', 'Customer service', 'Ask the studio'],
-      ['about', 'ℹ', 'About', 'The academy'],
+      ['myattendance', 'clock', 'Attendance', 'Check in & out'],
+      ['courses', 'play', 'Courses', round ? esc(round.name) : 'No round yet'],
+      ['homework', 'pen', 'Tasks', pendingHw ? `${big(pendingHw)} still to hand in` : 'All handed in'],
+      ['quizzes', 'file-text', 'Quizzes', newQuiz ? `${big(newQuiz)} new` : 'Nothing new'],
+      ['notes', 'pin', 'Notes', `${big(notes.length)} notes`],
+      ['mypay', 'credit-card', 'Account', `${big(moneyText(paid))} paid`],
+      ['help', 'message-circle', 'Customer service', 'Ask the studio'],
+      ['about', 'info', 'About', 'The academy'],
     ].filter(([p]) => !isHidden(p)))}
     ${notes.length ? `<div class="sec-title">Latest notes</div>${notes.slice(0, 3).map((n) => `<div class="card"><div class="t-card">${esc(n.title)}</div>${n.body ? `<div class="note-body">${esc(n.body)}</div>` : ''}</div>`).join('')}` : ''}</div>`;
   runCounters(c);
@@ -233,12 +393,14 @@ PAGES.myattendance = async (c) => {
 /* ============ STUDENT COURSES (videos, read-only) ============ */
 PAGES.courses_trainee = async (c) => {
   // server already scopes videos to the student's round (+ global); no type tabs for students
-  const videos = await GET('/api/videos');
+  // a record with no title, no file and no link has nothing to show — skip it
+  // rather than draw an empty card
+  const videos = (await GET('/api/videos')).filter((v) => v.title || v.file || v.url);
   c.innerHTML = title('My course', '') +
     (videos.length ? videos.map((v) => `<div class="card">
       <div class="t-card">${esc(v.title)}</div>
       ${v.description ? `<div class="note-body">${esc(v.description)}</div>` : ''}
-      ${videoEmbed(v)}</div>`).join('') : empty('No videos in your course yet', '🎬', 'Your teacher\'s videos will show here.'));
+      ${videoEmbed(v)}</div>`).join('') : empty('No videos in your course yet', 'play', 'Your teacher\'s videos will show here.'));
 };
 
 /* ============ STUDENT TASKS ============ */
@@ -264,9 +426,9 @@ PAGES.homework_trainee = async (c) => {
           <div class="hint">${n} photo${n === 1 ? '' : 's'} · sent ${esc(fmtDay(sub.submitted_at))}${sub.grade ? ' · ' + esc(sub.grade) : ''}</div>
           ${sub.feedback ? `<div class="upd upd-studio task-fb"><div class="upd-h">Dalia's note</div><div class="upd-b">${esc(sub.feedback)}</div></div>` : ''}
           <div class="form-acts"><button class="btn sec" onclick="submitHw(${h.id})">Add or remove photos</button></div>`
-        : `<div class="form-acts"><button class="btn" onclick="submitHw(${h.id})">📷 Upload my pattern</button></div>`}
+        : `<div class="form-acts"><button class="btn" onclick="submitHw(${h.id})">${ic('camera', 16, 'ic-lead')}Upload my pattern</button></div>`}
     </div>`;
-    }).join('') : empty('No tasks yet', '✏️', 'Your teacher\'s homework will show here.'));
+    }).join('') : empty('No tasks yet', 'pen', 'Your teacher\'s homework will show here.'));
 };
 
 /* --- upload sheet: shoot or pick as many pages as you like, full size, no cropping --- */
@@ -278,8 +440,8 @@ window.submitHw = (id) => {
   modal(`<h3>${esc(h.title || 'Upload pattern')}</h3>
     <p class="hint sheet-lead">Photograph every page. Nothing is cropped — the whole sheet is kept.</p>
     <div class="row sheet-gap">
-      <button class="btn ghost" onclick="hwAdd(true)">📷 Camera</button>
-      <button class="btn ghost" onclick="hwAdd(false)">🖼 From phone</button>
+      <button class="btn ghost" onclick="hwAdd(true)">${ic('camera', 16, 'ic-lead')}Camera</button>
+      <button class="btn ghost" onclick="hwAdd(false)">${ic('image', 16, 'ic-lead')}From phone</button>
     </div>
     <div id="hwGrid" class="scan-grid sheet-gap"></div>
     <label>Note for Dalia (optional)</label><textarea id="hwNote">${esc((h.my_submission && h.my_submission.note) || '')}</textarea>
@@ -297,7 +459,7 @@ function hwPaint() {
       <button class="scan-del" onclick="hwDelNew(${i})" aria-label="Remove photo">✕</button>
       <span class="scan-tag new">new</span></div>`).join('');
   const total = window._hwOld.length + window._hwNew.length;
-  g.innerHTML = (old + fresh) || empty('No photos yet', '📷', { sm: true, hint: 'Tap Camera to start' });
+  g.innerHTML = (old + fresh) || empty('No photos yet', 'camera', { sm: true, hint: 'Tap Camera to start' });
   const btn = $('#hwSend');
   if (btn) btn.textContent = window._hwNew.length
     ? `Send ${window._hwNew.length} new photo${window._hwNew.length === 1 ? '' : 's'}`
@@ -327,13 +489,13 @@ PAGES.quizzes_trainee = async (c) => {
   // button under it), Start or her own score sits at the end
   c.innerHTML = pageHead('Quizzes') +
     (quizzes.length ? `<div class="card list">${quizzes.map((q) => listRow({
-      icon: '📝',
+      icon: 'file-text',
       titleHtml: `${esc(q.title)}${q.ref_code ? ' ' + pillHtml(q.ref_code, 'muted') : ''}`,
       sub: `${Number(q.questions_count) || 0} questions · ${Number(q.duration_min) || 0} min · all results`,
       amount: q.my_attempt ? pillHtml(`${q.my_attempt.score}/${q.my_attempt.total}`, 'ok') : '',
       end: q.my_attempt ? '' : `<button class="btn sm" onclick="event.stopPropagation();startQuiz(${Number(q.id)})">Start</button>`,
       onclick: `quizResults(${Number(q.id)},${jsq(q.title)})`,
-    })).join('')}</div>` : empty('No quizzes available', '📝', 'New quizzes from your teacher show here.'));
+    })).join('')}</div>` : empty('No quizzes available', 'file-text', 'New quizzes from your teacher show here.'));
 };
 let _quizState = null;
 window.startQuiz = async (id) => {
@@ -380,7 +542,7 @@ PAGES.notes_trainee = async (c) => {
   c.innerHTML = pageHead('Notes & instructions') +
     (notes.length ? notes.map((n) => `<div class="card"><div class="t-card">${esc(n.title)}</div>
       <div class="sub muted">${esc(fmtDay(n.created_at))}</div>
-      ${n.body ? `<div class="note-body">${esc(n.body)}</div>` : ''}</div>`).join('') : empty('No notes yet', '📌', 'Notes from your teacher show here.'));
+      ${n.body ? `<div class="note-body">${esc(n.body)}</div>` : ''}</div>`).join('') : empty('No notes yet', 'pin', 'Notes from your teacher show here.'));
 };
 
 /* ============ STUDENT ACCOUNT (payments) ============ */
@@ -398,20 +560,20 @@ PAGES.mypay = async (c) => {
     return listRow({
       avatar: p.image
         ? `<span class="lr-pic"><img src="${esc(mediaUrl(p.image))}" alt="" loading="lazy" onclick="event.stopPropagation();lightbox(${jsq(mediaUrl(p.image))})"/></span>`
-        : `<span class="lr-pic">${p.method === 'cash' ? '💵' : '🏦'}</span>`,
+        : `<span class="lr-pic">${p.method === 'cash' ? ic('banknote') : ic('landmark')}</span>`,
       title: p.kind === 'deposit' ? 'Deposit' : 'Instalment',
       sub: [esc(fmtDay(p.paid_at)), esc(how.short || how.label), p.note ? esc(p.note) : ''].filter(Boolean).join(' · '),
       amount: money(p.amount),
       amountSub: sentText(p) ? esc(sentText(p)) : '',
-      end: iconBtn('🧾', 'Print receipt', `printMyPay(${Number(i)})`),
+      end: iconBtn('receipt', 'Print receipt', `printMyPay(${Number(i)})`),
     });
   };
   c.innerHTML = title('My account', '') +
     figHero('Total paid', money0(paid), `${pay.length} payment${pay.length === 1 ? '' : 's'}`) + `
     <div class="sec-title">My payments</div>
-    <div class="card list">${pay.length ? pay.map(payRow).join('') : empty('No payments yet', '💵', { sm: true })}</div>
+    <div class="card list">${pay.length ? pay.map(payRow).join('') : empty('No payments yet', 'banknote', { sm: true })}</div>
     ${upcoming.length ? `<div class="sec-title">Upcoming payments</div><div class="card list">${upcoming.map((r) => listRow({
-      icon: '📅',
+      icon: 'calendar',
       title: fmtDay(r.due_date),
       sub: r.note ? esc(r.note) : 'Due',
       amount: money(r.amount),
@@ -504,10 +666,10 @@ function attScreen(c, att, titleTxt) {
   const dateStr = now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'short' });
   const shiftLine = `<div class="ck-shift">Your shift · ${hhmmOf(s.inMin)} – ${hhmmOf(s.outMin)}${s.grace ? ` · ${s.grace}m grace` : ''}</div>`;
   const ring = st === 'out'
-    ? `<button class="ck-ring out" onclick="doAttCheck()"><span class="ic">🕒</span><span class="lbl">Check in</span></button>`
+    ? `<button class="ck-ring out" onclick="doAttCheck()"><span class="ic">${ic('clock')}</span><span class="lbl">Check in</span></button>`
     : st === 'in'
-      ? `<button class="ck-ring in" onclick="doAttCheck()"><span class="ic">👋</span><span class="lbl">Check out</span></button>`
-      : `<div class="ck-ring done"><span class="ic">✓</span><span class="lbl">Done</span></div>`;
+      ? `<button class="ck-ring in" onclick="doAttCheck()"><span class="ic">${ic('log-out')}</span><span class="lbl">Check out</span></button>`
+      : `<div class="ck-ring done"><span class="ic">${ic('check')}</span><span class="lbl">Done</span></div>`;
   const todayMarks = rec ? dayMarks(rec) : null;
   const status = st === 'out'
     ? `<div class="ck-status"><span class="muted">No check-in yet — tap to start your day</span></div>`
@@ -529,7 +691,7 @@ function attScreen(c, att, titleTxt) {
   const overTotal = mine.reduce((x, r) => x + r.m.over, 0);
   const lateDays = mine.filter((r) => r.m.late).length;
 
-  c.innerHTML = pageHead(titleTxt, '🕒') +
+  c.innerHTML = pageHead(titleTxt, 'clock') +
     `<div class="card checkin">
        <div class="ck-clock" id="ckClock">${_hhmm(now)}</div><div class="ck-date">${dateStr}</div>
        ${shiftLine}
@@ -537,8 +699,8 @@ function attScreen(c, att, titleTxt) {
        ${status}
      </div>
      ${state.user.role === 'admin'
-    ? `<button class="btn ghost sm ck-fix" onclick="fixMyDay()">✎ Forgot to check in/out? Put the day right</button>`
-    : `<button class="btn ghost sm ck-fix" onclick="requestManualLog()">🕒 Forgot to check in/out? Request a manual log</button>`}
+    ? `<button class="btn ghost sm ck-fix" onclick="fixMyDay()">${ic('pen', 16, 'ic-lead')}Forgot to check in/out? Put the day right</button>`
+    : `<button class="btn ghost sm ck-fix" onclick="requestManualLog()">${ic('clock', 16, 'ic-lead')}Forgot to check in/out? Request a manual log</button>`}
      <div class="sec-title">This month</div>
      ${kpis([
        [`Late · ${lateDays} day${lateDays === 1 ? '' : 's'}`, esc(fmtDur(lateTotal)), lateTotal ? 'bad' : 'ok'],
@@ -550,12 +712,12 @@ function attScreen(c, att, titleTxt) {
        // the day as "8 Oct" with its weekday, the times under it and the marks
        // (late, overtime) as pills on their own line; the hours on the right
        return listRow({
-         icon: a.check_out ? '✓' : (a.check_in ? '◐' : '—'),
+         icon: a.check_out ? 'check' : (a.check_in ? 'clock' : 'minus'),
          title: `${fmtDay(a.date)} · ${weekdayName(a.date)}`,
          sub: `In ${esc(a.check_in || '—')} · Out ${esc(a.check_out || '—')}<div class="d-pills">${markPills(m)}</div>`,
          amount: (a.check_in && a.check_out) ? esc(fmtDur(attMins(a.check_in, a.check_out))) : '',
        });
-     }).join('') : empty('No records yet', '🕒', { sm: true })}</div>`;
+     }).join('') : empty('No records yet', 'clock', { sm: true })}</div>`;
 
   clearInterval(window._ckTimer);
   const tick = () => {
@@ -685,8 +847,12 @@ PAGES.myoverview = async (c) => {
   const hours = sal
     ? `${esc(sal.shift_start)} – ${esc(sal.shift_end)}${sal.shift_is_own ? '' : ' <span class="hint">· the studio\'s</span>'}`
     : '—';
-  c.innerHTML = pageHead('My record', '🧾') +
-    `<div class="card">
+  // Her profile, install and sign-out: the top bar no longer carries her
+  // avatar, so for the team they start here (the others reach the same page
+  // from Me along the bottom). Only her own name and photo.
+  c.innerHTML = pageHead('My record') +
+    `<div class="card me-profile">${listRow({ title: u.name, sub: 'Profile · sign out', onclick: "go('profile')", avatar: avatarHtml(u, 'pav') })}</div>
+    <div class="card">
       ${kv('Role', roleLabel(u.role))}
       ${kv('Job title', u.job_title ? esc(u.job_title) : '—')}
       ${kv('Base salary', money(u.base_salary))}
@@ -724,11 +890,11 @@ PAGES.myadvances = async (c) => {
   const advances = await GET('/api/advances');
   const open = advances.filter((a) => !a.complete && (a.status || 'approved') === 'approved');
   const owing = open.reduce((t, a) => t + (a.total - a.paid_amount), 0);
-  c.innerHTML = pageHead('Advances', '💵') +
+  c.innerHTML = pageHead('Advances', 'banknote') +
     (owing ? figHero('Still to come off your pay', money0(owing), `${open.length} advance${open.length === 1 ? '' : 's'} not yet paid off`)
       : (advances.length ? figHero('Still to come off your pay', money0(0), 'Nothing left to pay off ✓') : '')) +
     `<button class="btn list-add" onclick="requestAdvance()">＋ Request an advance</button>` +
-    (advances.length ? advances.map((a) => advanceCard(a, false)).join('') : empty('No advances', '💵', 'An advance you ask for shows here.'));
+    (advances.length ? advances.map((a) => advanceCard(a, false)).join('') : empty('No advances', 'banknote', 'An advance you ask for shows here.'));
 };
 
 /* The hours she has put on the dresses: a button to log more, and what she has
@@ -740,11 +906,11 @@ PAGES.myhours = async (c) => {
   const week = new Date(Date.parse(today() + 'T00:00:00Z') - 7 * 864e5).toISOString().slice(0, 10);
   const wk = rows.filter((r) => r.date >= week).reduce((t, r) => t + (Number(r.minutes) || 0), 0);
   const mo = rows.reduce((t, r) => t + (Number(r.minutes) || 0), 0);
-  c.innerHTML = pageHead('My hours', '🧵') +
+  c.innerHTML = pageHead('My hours', 'spool') +
     kpis([['Last 7 days', esc(lhFmt(wk))], ['This month', esc(lhFmt(mo))]]) +
     `<button class="btn list-add" onclick="openLogHours({ afterSave: () => go('myhours') })">＋ Log my hours</button>
     <div class="sec-title">This month</div>
-    ${rows.length ? lhRowsHtml(rows, 'myHoursDel') : empty('No hours logged this month', '🧵', 'The hours you put on a dress show here.')}`;
+    ${rows.length ? lhRowsHtml(rows, 'myHoursDel') : empty('No hours logged this month', 'spool', 'The hours you put on a dress show here.')}`;
 };
 window.myHoursDel = (id) => confirmDel('Take these hours off?', async () => {
   await DEL('/api/dress-hours/' + id);
@@ -761,17 +927,17 @@ PAGES.myfloat = async (c) => {
   // her own float is always hers to read, so a failure here is a failure to
   // load — shown as one, never as "you are not holding any cash"
   try { f = await GET('/api/floats/' + state.user.id); } catch (e) {
-    c.innerHTML = pageHead('Cash I hold', '🧰') + errorBlock(e);
+    c.innerHTML = pageHead('Cash I hold', 'wallet') + errorBlock(e);
     return;
   }
   if (!f || !f.entries.length) {
-    c.innerHTML = pageHead('Cash I hold', '🧰') + empty('You are not holding any of the studio\'s cash', '🧰');
+    c.innerHTML = pageHead('Cash I hold', 'wallet') + empty('You are not holding any of the studio\'s cash', 'wallet');
     return;
   }
   window._myFloat = f;
   const spending = f.entries.filter((e) => e.kind === 'cost' || e.kind === 'invoice');
   const cash = f.entries.filter((e) => e.kind === 'handed' || e.kind === 'back');
-  const row = (e) => {
+  const row = (e, inMonth) => {
     const m = FLOAT_ENTRY[e.kind] || FLOAT_ENTRY.cost;
     // what it was for leads the line; the shop and the rest go under it, or a
     // phone gives "Fabric & materials · صلاح سواريه" three lines of its own
@@ -782,23 +948,23 @@ PAGES.myfloat = async (c) => {
     // one list row: the invoice photo (tap for full size) or the kind's icon,
     // the day as "8 Oct", the amount on the right in the kind's colour, and the
     // bin only where she may still take it back
-    const dressLine = (e.dresses || []).map((x) => '👗 ' + esc(x.label || ('Dress #' + x.dress_id))).join(' · ');
+    const dressLine = (e.dresses || []).map((x) => esc(x.label || ('Dress #' + x.dress_id))).join(' · ');
     return listRow({
       avatar: e.image
         ? `<span class="lr-pic"><img src="${esc(mediaUrl(e.image))}" alt="" loading="lazy" onclick="lightbox(${jsq(mediaUrl(e.image))})"/></span>`
-        : `<span class="lr-pic">${esc(m.ic)}</span>`,
+        : `<span class="lr-pic">${glyph(m.ic, 20)}</span>`,
       title: head,
-      sub: [e.date ? esc(fmtDay(e.date)) : '', rest ? esc(rest) : '',
+      sub: [e.date ? esc(inMonth ? fmtWeekday(e.date) : fmtDay(e.date)) : '', rest ? esc(rest) : '',
         (e.kind === 'cost' && !e.image && e.mine) ? 'no invoice' : '', dressLine].filter(Boolean).join(' · '),
       amount: `${esc(m.sign)} ${money(e.amount)}`,
       amountCls: m.cls,
-      end: e.can_remove ? iconBtn('🗑', 'Take this one off', `undoMyFloatSpend(${Number(e.id)})`, 'plain danger') : '',
+      end: e.can_remove ? iconBtn('trash', 'Take this one off', `undoMyFloatSpend(${Number(e.id)})`, 'plain danger') : '',
     });
   };
-  c.innerHTML = pageHead('Cash I hold', '🧰') +
+  c.innerHTML = pageHead('Cash I hold', 'wallet') +
     kpis([
       ['Received', money0(f.handed)],
-      ['Spent', money0(f.spent), 'bad'],
+      ['Spent', money0(f.spent), f.spent ? 'cost' : ''],
       ['In your hand', money0(f.balance), f.balance < 0 ? 'bad' : 'ok'],
     ]) + `
     ${f.back ? `<div class="hint sec-hint">${money(f.back)} of it has been given back.</div>` : ''}
@@ -809,11 +975,11 @@ PAGES.myfloat = async (c) => {
     ${f.can_spend ? '<button class="btn list-add" onclick="myFloatSpend()">＋ Write down what I bought</button>' : ''}
 
     <div class="sec-title">Spent out of it <span class="sec-ct">· ${spending.length}</span></div>
-    <div class="card list fl-list">${spending.length ? spending.map(row).join('')
-      : empty('Nothing has been spent from it yet', '🧾', { sm: true })}</div>
+    ${spending.length ? listSections(spending, { date: (e) => e.date, amount: (e) => e.amount, row: (e) => row(e, true), cls: 'card list fl-list' })
+      : `<div class="card list fl-list">${empty('Nothing has been spent from it yet', 'receipt', { sm: true })}</div>`}
 
     <div class="sec-title">The cash itself</div>
-    <div class="card list fl-list">${cash.map(row).join('')}</div>
+    <div class="card list fl-list">${cash.map((e) => row(e)).join('')}</div>
 `;
 };
 
@@ -830,17 +996,36 @@ window.myFloatSpend = async () => {
     try { dressHtml = await dressPicker({ name: 'dress_id', allowSplit: true }); } catch (e) { dressHtml = ''; }
   }
   const types = (f.types || []).filter(Boolean);
+  // What she spent before, by what it was for, is what a new figure is held
+  // against — her own entries, nobody else's.
+  const past = (f.entries || []).filter((e) => e.kind === 'cost' || e.kind === 'invoice')
+    .map((e) => ({ amount: e.amount, type: e.type || String(e.note || '').split(' · ')[0] }));
+  const warn = (name, v, form) => {
+    if (name !== 'amount') return '';
+    const out = [];
+    const held = Number(f.balance) || 0;
+    // allowed (the studio then owes her), but she should know before she saves
+    if (held >= 0 && v > held) out.push(`More than the ${moneyText(held)} you hold — the rest is your own money`);
+    const t = (form.querySelector('select[name="type"]') || {}).value;
+    out.push(usualCostWarn(past, v, t));
+    return out;
+  };
+  // the amount first and large; nothing is chosen for "What for" until she
+  // chooses it, and "Other" is asked only for "Something else…"
   formModal('What did you buy?', [
-    { name: 'type', label: 'What for', type: 'select', required: true,
-      options: [...types.map((t) => ({ value: t, label: t })), { value: '__other', label: 'Something else…' }] },
-    { name: 'other', label: 'Other', placeholder: 'name it yourself' },
     { name: 'amount', label: 'Amount', type: 'number', required: true },
+    { name: 'type', label: 'What for', type: 'select', required: true, err: 'Choose what it was for',
+      options: [{ value: '', label: '— choose —' }, ...types.map((t) => ({ value: t, label: t })), { value: '__other', label: 'Something else…' }] },
+    { name: 'other', label: 'Name it', placeholder: 'what it was for', required: true, err: 'Name what it was for', when: { field: 'type', is: '__other' } },
+    { name: 'image', label: 'Invoice', type: 'image' },
     // the shops the studio already deals with; anything else goes in the note
     { name: 'vendor_id', label: 'Shop', type: 'select',
       options: [{ value: '', label: '— not one of ours —' }, ...(f.vendors || []).map((v) => ({ value: v.id, label: v.name }))] },
     { name: 'date', label: 'Date', type: 'date', value: today() },
     { name: 'note', label: 'Note', placeholder: 'a shop not on the list' },
-    { name: 'image', label: 'Invoice', type: 'image' },
+    // "For which dress?" is not one of formModal's own kinds: the picker's own
+    // markup goes in, and is read back from the form when she saves
+    ...(dressHtml ? [{ name: 'dress_id', label: 'For which dress?', type: 'html', html: dressHtml }] : []),
   ], async (d) => {
     const type = d.type === '__other' ? String(d.other || '').trim() : d.type;
     if (!type) throw new Error('What was it for?');
@@ -851,11 +1036,7 @@ window.myFloatSpend = async () => {
     const r = await POST('/api/floats/spend', { type, amount: Number(d.amount), date: d.date, note: d.note, image: d.image, vendor_id: d.vendor_id || null, ...pick });
     toast(`Written down ✓ · ${moneyText(r.balance)} left in your hand`);
     go('myfloat');
-  }, { submitLabel: 'Write it down', perStep: 4 });
-  // the picker is not one of formModal's own field kinds, so it goes in by hand,
-  // under the note, and is read back from the form when she saves
-  const note = dressHtml && document.querySelector('#fm [name="note"]');
-  if (note) note.insertAdjacentHTML('afterend', `<label>For which dress? <span class="hint">(optional)</span></label>${dressHtml}`);
+  }, { submitLabel: 'Write it down', moneyWarn: warn });
 };
 window.undoMyFloatSpend = (id) => confirmDel('Take this one off again?', async () => {
   await DEL('/api/floats/spend/' + id);
@@ -881,12 +1062,12 @@ PAGES.mysalary = async (c) => {
   // arithmetic she would have to scroll past. The notification tells her to
   // confirm; this is the thing it should land her on.
   const waiting = pays.filter((x) => x.status !== 'confirmed');
-  const waitingCard = waiting.map((x) => `<div class="card pay-wait">
+  const waitingCard = waiting.map((x, i) => `<div class="card pay-wait">
       <div class="pw-k">The studio sent you</div>
       <div class="pw-v">${money(x.amount)}</div>
       <div class="pw-m">${x.month ? esc(monthLabel(x.month)) : ''}${x.note ? ' · ' + esc(x.note) : ''} · ${esc(fmtDay(x.created_at))}</div>
       ${x.image ? `<img class="thumb pw-img" src="${esc(mediaUrl(x.image))}" onclick="lightbox(${jsq(mediaUrl(x.image))})" alt=""/>` : ''}
-      <div class="form-acts"><button class="btn" onclick="confirmSalary(${x.id})">✓ I received this</button></div>
+      <div class="form-acts"><button class="btn${i ? ' sec' : ''}" onclick="confirmSalary(${x.id})">${ic('check', 18, 'ic-lead')}I received this</button></div>
       <div class="hint pw-hint">Tap once the money is with you. The studio is told.</div>
     </div>`).join('');
   // one row a salary payment; the same words as the card above for the same
@@ -897,21 +1078,21 @@ PAGES.mysalary = async (c) => {
   const payRow = (p) => listRow({
     avatar: p.image
       ? `<span class="lr-pic"><img src="${esc(mediaUrl(p.image))}" alt="" loading="lazy" onclick="lightbox(${jsq(mediaUrl(p.image))})"/></span>`
-      : '<span class="lr-pic">💵</span>',
+      : ('<span class="lr-pic">' + ic('banknote') + '</span>'),
     title: p.month ? monthLabel(p.month) : 'Salary',
     sub: [p.note ? `<bdi>${esc(p.note)}</bdi>` : '', esc(fmtDay(p.created_at))].filter(Boolean).join(' · '),
     amount: money(p.amount),
-    amountSub: p.status === 'confirmed' ? '<span class="ok">Confirmed ✓</span>' : '<span class="warn">To confirm ↑</span>',
+    amountSub: p.status === 'confirmed' ? `<span class="ok">${ic('check', 14, 'ic-lead')}Confirmed</span>` : '<span class="warn">To confirm ↑</span>',
   });
-  c.innerHTML = pageHead('My salary', '💵') + waitingCard +
+  c.innerHTML = pageHead('My salary', 'banknote') + waitingCard +
     monthBox({ value: month, onchange: 'setMySalMonth(this.value)', placeholder: 'This month', label: 'Month' }) +
     (sal ? `<div class="row sal-acts">
-      <button class="btn sec sm" onclick="openPayslip(window._mySal)">🖨 My payslip</button>
-      <button class="btn sec sm" onclick="openAttSheet(window._mySal)">🗓 My days</button>
+      <button class="btn sec sm" onclick="openPayslip(window._mySal)">${ic('printer', 16, 'ic-lead')}My payslip</button>
+      <button class="btn sec sm" onclick="openAttSheet(window._mySal)">${ic('calendar', 16, 'ic-lead')}My days</button>
     </div>` : '') +
-    (sal ? salaryBreakdown(sal, month) : salErr ? errorBlock(salErr) : empty('No salary info yet', '💵', 'Your month shows here once the studio has set your pay.')) +
+    (sal ? salaryBreakdown(sal, month) : salErr ? errorBlock(salErr) : empty('No salary info yet', 'banknote', 'Your month shows here once the studio has set your pay.')) +
     `<div class="sec-title">Salary sent to me</div>
-     <div class="card list">${pays.length ? pays.map(payRow).join('') : empty('No salary sent yet', '💵', { sm: true })}</div>`;
+     <div class="card list">${pays.length ? pays.map(payRow).join('') : empty('No salary sent yet', 'banknote', { sm: true })}</div>`;
 };
 window.setMySalMonth = (m) => { window._mySalMonth = m; go('mysalary'); };
 
@@ -933,14 +1114,16 @@ function salaryBreakdown(s, month) {
   if (s.extra_hours) earned.push(line('Work from home', `${fmtDur(Number(s.extra_hours) * 60)} at ${moneyText(s.hourly)}/h`, '+ ' + money(s.extra_task_pay), 'ok'));
   if (s.bonus) earned.push(line('Bonus', '', '+ ' + money(s.bonus), 'ok'));
 
+  // what comes off is an ordinary line, in ink with its minus sign; red is
+  // kept for a net below zero
   const off = [];
   // In a part month the earning line above already counts only the days that
   // were hers; a day she missed is not one of them and must not come off twice.
-  if (s.absent_days && !s.part_month) off.push(line('Absence', `${s.absent_days} day(s) × ${moneyText(s.daily)}`, '− ' + money(s.absence_deduction), 'bad'));
-  if (s.unpaid_off_days && !s.part_month) off.push(line('Unpaid weekly day off', `${s.unpaid_off_days} day(s) × ${moneyText(s.daily)}`, '− ' + money(s.unpaid_off_deduction), 'bad'));
-  if (s.late_minutes) off.push(line('Lateness', `${fmtDur(s.late_minutes)} past the grace × ${s.late_mult || 1} at ${moneyText(s.hourly)}/h`, '− ' + money(s.late_deduction), 'bad'));
-  if (s.deductions) off.push(line('Deductions', '', '− ' + money(s.deductions), 'bad'));
-  if (s.advances) off.push(line('Advances taken', 'already in hand', '− ' + money(s.advances), 'bad'));
+  if (s.absent_days && !s.part_month) off.push(line('Absence', `${s.absent_days} day(s) × ${moneyText(s.daily)}`, '− ' + money(s.absence_deduction), 'minus'));
+  if (s.unpaid_off_days && !s.part_month) off.push(line('Unpaid weekly day off', `${s.unpaid_off_days} day(s) × ${moneyText(s.daily)}`, '− ' + money(s.unpaid_off_deduction), 'minus'));
+  if (s.late_minutes) off.push(line('Lateness', `${fmtDur(s.late_minutes)} past the grace × ${s.late_mult || 1} at ${moneyText(s.hourly)}/h`, '− ' + money(s.late_deduction), 'minus'));
+  if (s.deductions) off.push(line('Deductions', '', '− ' + money(s.deductions), 'minus'));
+  if (s.advances) off.push(line('Advances taken', 'already in hand', '− ' + money(s.advances), 'minus'));
 
   return `<div class="card">
     <div class="sal-days">
@@ -989,7 +1172,7 @@ PAGES.myrequests = async (c) => {
     sub: esc(note || weekdayName(d.date)),
   });
 
-  c.innerHTML = pageHead('Absences & advances', '🗂') + `
+  c.innerHTML = pageHead('Absences & advances', 'folder') + `
     <div class="btn-row"><button class="btn" onclick="reportAbsence()">＋ Report absence</button>
       <button class="btn sec" onclick="requestAdvance()">＋ Request advance</button></div>
     ${monthBox({ value: month, onchange: 'setMyReqMonth(this.value)', placeholder: 'This month', label: 'Month' })}
@@ -1002,26 +1185,26 @@ PAGES.myrequests = async (c) => {
 
     <div class="sec-title">Days missed</div>
     <div class="card list">${missed.length
-      ? missed.map((d) => dayRow(d, '✕', pillHtml('Absent', 'bad'),
+      ? missed.map((d) => dayRow(d, 'x', pillHtml('Absent', 'bad'),
           sal.daily ? `${moneyText(sal.daily)} off the month` : '')).join('')
-      : empty(sal ? 'Not a day missed this month' : 'No absences', '✓', { sm: true })}</div>
+      : empty(sal ? 'Not a day missed this month' : 'No absences', 'check', { sm: true })}</div>
 
     ${paidLeave.length || unpaid.length ? `<div class="sec-title">Leave</div>
-      <div class="card list">${paidLeave.map((d) => dayRow(d, '🌴', pillHtml('Paid absence', 'ok'), 'Paid in full')).join('')}
-        ${unpaid.map((d) => dayRow(d, '🌴', pillHtml('Unpaid leave', 'bad'), '')).join('')}</div>` : ''}
+      <div class="card list">${paidLeave.map((d) => dayRow(d, 'umbrella', pillHtml('Paid absence', 'ok'), 'Paid in full')).join('')}
+        ${unpaid.map((d) => dayRow(d, 'umbrella', pillHtml('Unpaid leave', 'bad'), '')).join('')}</div>` : ''}
 
     ${reported.length ? `<div class="sec-title">What I reported</div>
       <div class="card list">${reported.map((a) => {
         const st = a.status || 'confirmed';
         return listRow({
-          icon: '✍',
+          icon: 'pen',
           titleHtml: `${esc(fmtDay(a.date))} ${pillHtml(st === 'confirmed' ? 'Confirmed' : 'Pending', st === 'confirmed' ? 'ok' : 'warn')}`,
           sub: a.reason ? esc(a.reason) : 'Absent day',
         });
       }).join('')}</div>` : ''}
 
     <div class="sec-title">My advances</div>
-    ${advances.length ? advances.map((a) => advanceCard(a, false)).join('') : empty('No advances', '💵', { sm: true })}`;
+    ${advances.length ? advances.map((a) => advanceCard(a, false)).join('') : empty('No advances', 'banknote', { sm: true })}`;
 };
 window.setMyReqMonth = (m) => { window._myReqMonth = m; go('myrequests'); };
 const WEEKDAY_NAME = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -1053,7 +1236,7 @@ PAGES.mydresses = async (c, opts = {}) => {
   // end of it that switches on and off (it was a second row of chips that
   // looked exactly like the first). Same handlers as before.
   const chips = isStaff ? chipsBar([['all', 'All'], ['open', 'New'], ['in_progress', 'In progress'], ['delivered', 'Delivered']], stF, 'myDressStatus')
-      .replace(/<\/div>$/, `<button type="button" class="chip chip-f${mine ? ' has' : ''}" aria-pressed="${!!mine}" onclick="myDressTab(${mine ? 0 : 1})">👤 Assigned to me</button></div>`)
+      .replace(/<\/div>$/, `<button type="button" class="chip chip-f${mine ? ' has' : ''}" aria-pressed="${!!mine}" onclick="myDressTab(${mine ? 0 : 1})">${ic('user', 16, 'ic-lead')}Assigned to me</button></div>`)
     + searchBox({ placeholder: 'Search by client name', value: window._myDressSearch || '', oninput: "window._myDressSearch=this.value;liveSearch(this.value,'#myDressList')" })
     + `<div class="hint sec-hint">${list.length} dress${list.length === 1 ? '' : 'es'}</div>` : '';
   const stKind = (s) => (s === 'delivered' ? 'ok' : s === 'in_progress' ? 'warn' : 'muted');
@@ -1065,32 +1248,32 @@ PAGES.mydresses = async (c, opts = {}) => {
     (list.length ? list.map((d) => `<div class="card dress-card" id="dress_${d.id}" data-name="${esc((d.customer_name || '').toLowerCase())}">
       ${d.unread ? `<span class="notif-dot">${Number(d.unread)}</span>` : ''}
       <div class="t-card dress-nm">${esc(d.customer_name)} ${pillHtml(stEn[d.status] || d.status || '', stKind(d.status))}</div>
-      <div class="sub muted">Delivery: ${esc(fmtDay(d.delivery_date))}${isStaff ? ' · ' + (d.assignee_name ? '👤 ' + esc(d.assignee_name) : 'Unassigned') : ''}</div>
-      ${(isStaff && d.note) ? `<div class="sub dress-note">📝 ${esc(d.note)}</div>` : ''}
+      <div class="sub muted">Delivery: ${esc(fmtDay(d.delivery_date))}${isStaff ? ' · ' + (d.assignee_name ? esc(d.assignee_name) : 'Unassigned') : ''}</div>
+      ${(isStaff && d.note) ? `<div class="sub dress-note">${ic('file-text', 16, 'ic-lead')}${esc(d.note)}</div>` : ''}
       ${isStaff ? dressMeasuresHtml(d) : ''}
       ${(!isStaff && d.price != null) ? `<div class="sec-title">Payment</div>
         ${kpis([
           ['Total', money0(d.price)],
           ['Paid', money0(d.paid || 0), 'ok'],
-          ['Remaining', money0(d.remaining || 0), d.remaining ? 'bad' : 'ok'],
+          ['Remaining', money0(d.remaining || 0), d.remaining ? 'warn' : 'ok'],
         ])}
         <div class="card list flat">${(d.payments && d.payments.length) ? d.payments.map((p, i) => listRow({
-          icon: p.method === 'cash' ? '💵' : '🏦',
+          icon: p.method === 'cash' ? 'banknote' : 'landmark',
           title: p.kind === 'deposit' ? 'Deposit' : p.kind === 'payment' ? 'Payment' : (p.method === 'cash' ? 'Cash' : 'Transfer'),
           sub: [esc(fmtDay(p.paid_at)), p.kind ? (p.method === 'cash' ? 'Cash' : 'Transfer') : '', p.note ? esc(p.note) : ''].filter(Boolean).join(' · '),
           amount: money(p.amount),
-          end: iconBtn('🧾', 'Print receipt', `printDressPay(${Number(d.id)},${Number(i)})`),
-        })).join('') : empty('No payments yet', '💳', { sm: true })}</div>` : ''}
+          end: iconBtn('receipt', 'Print receipt', `printDressPay(${Number(d.id)},${Number(i)})`),
+        })).join('') : empty('No payments yet', 'credit-card', { sm: true })}</div>` : ''}
       ${d.fittings.length ? `<div class="sec-title">Fitting dates</div><div class="card list flat">${d.fittings.map((f) => listRow({
-          icon: f.done ? '✓' : '📅',
+          icon: f.done ? 'check' : 'calendar',
           title: fmtDay(f.fitting_date),
           sub: f.note ? esc(f.note) : (f.done ? 'Done' : 'Coming up'),
         })).join('')}</div>` : ''}
       ${d.images.length ? `<div class="sec-title">Dress photos</div><div class="gallery">${d.images.map((im) => `<img class="thumb dress-ph" loading="lazy" src="${esc(mediaUrl(im.image))}" onclick="lightbox(${jsq(mediaUrl(im.image))},${jsq(im.caption || d.customer_name)})" alt=""/>`).join('')}</div>` : ''}
       <div class="sec-title">Updates</div>
       <div id="dupd_${d.id}"><div class="hint">Loading…</div></div>
-      <div class="form-acts"><button class="btn sec sm" onclick="sendDressNote(${d.id})">📝 Send a note about your dress</button></div>
-    </div>`).join('') : empty(mine ? 'No dresses assigned to you' : 'No bookings yet', '👗')) + `</div>`;
+      <div class="form-acts"><button class="btn sec sm" onclick="sendDressNote(${d.id})">${ic('file-text', 16, 'ic-lead')}Send a note about your dress</button></div>
+    </div>`).join('') : empty(mine ? 'No dresses assigned to you' : 'No bookings yet', 'dress')) + `</div>`;
   list.forEach((d) => loadDressUpdates(d.id));
   if (isStaff && window._myDressSearch) liveSearch(window._myDressSearch, '#myDressList');
   if (window._openDressAfter) { const oid = window._openDressAfter; window._openDressAfter = null; setTimeout(() => { const el = document.getElementById('dress_' + oid); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 80); }
@@ -1112,14 +1295,14 @@ function dressMeasuresHtml(d) {
 window.sendDressNote = (id) => formModal('Note about the dress', [
   { name: 'body', label: 'Note', type: 'textarea' },
   { name: 'image', label: 'Photo (optional)', type: 'image' },
-], async (d) => { await POST('/api/dresses/' + id + '/updates', d); toast('Sent ✅'); closeModal(); go(state.page); });
+], async (d) => { await POST('/api/dresses/' + id + '/updates', d); toast('Sent'); closeModal(); go(state.page); });
 
 
 /* ============ CUSTOMER SERVICE — the customer's side ============ */
 const TOPIC_META = {
-  dress:   { icon: '👗', label: 'Book an appointment', hint: 'A consultation, a fitting, your gown', c: 'clients' },
-  course:  { icon: '🎓', label: 'Book a course', hint: 'Pick a round and hold your place', c: 'students' },
-  general: { icon: '✦', label: 'Anything else', hint: 'Visiting, prices, directions', c: 'about' },
+  dress:   { icon: 'dress', label: 'Book an appointment', hint: 'A consultation, a fitting, your gown', c: 'clients' },
+  course:  { icon: 'graduation-cap', label: 'Book a course', hint: 'Pick a round and hold your place', c: 'students' },
+  general: { icon: 'sparkles', label: 'Anything else', hint: 'Visiting, prices, directions', c: 'about' },
 };
 
 window.TOPIC_META = TOPIC_META;
@@ -1132,12 +1315,12 @@ window.askStudio = (topic) => {
 PAGES.help = async (c) => {
   const { threads } = await GET('/api/chats');
   window._threads = threads;
-  c.innerHTML = luxBackdrop() + '<div class="home-lux">' + title('Customer service', '') +
+  c.innerHTML = '<div class="home-lux">' + title('Customer service', '') +
     `<div class="card"><div class="t-card">How can we help?</div>
       <div class="sub muted help-lead">Write to us and the studio answers here. Pick what it is about.</div>
       <div class="ask-row">
         ${Object.entries(TOPIC_META).map(([k, m]) => `<button class="ask-btn" style="${tintVars(m.c)}" onclick="newChat('${k}')">
-          <span class="ask-ic">${m.icon}</span><span class="ask-t">${m.label}</span><span class="ask-h">${m.hint}</span></button>`).join('')}
+          <span class="ask-ic">${ic(m.icon, 22)}</span><span class="ask-t">${m.label}</span><span class="ask-h">${m.hint}</span></button>`).join('')}
       </div>
     </div>
     ${threads.length ? `<div class="sec-title">Your conversations</div>${threads.map(chatRowHtml).join('')}` : ''}
@@ -1149,7 +1332,7 @@ function chatRowHtml(t) {
   const m = TOPIC_META[t.topic] || TOPIC_META.general;
   return `<div class="chat-row" style="${tintVars(m.c)}" onclick="openChat(${t.id})">
     <span class="rail"></span>
-    <span class="ic">${m.icon}</span>
+    <span class="ic">${ic(m.icon, 20)}</span>
     <span class="txt"><span class="nm">${esc(t.subject || m.label)}${t.status === 'closed' ? ' ' + pillHtml('Closed', 'muted') : ''}</span>
       <span class="meta">${esc(t.brief_line || (t.last_body || '').slice(0, 60) || 'No messages yet')}</span>
       <span class="when">${esc(fmtDay(t.last_at))}</span></span>
@@ -1160,10 +1343,10 @@ function chatRowHtml(t) {
 /* A dress enquiry is a consultation brief — everything the atelier needs
    before the first fitting. Courses and general questions stay a note. */
 const BRIEF = {
-  garment: ['What are we making?', [['bridal', '👰 Bridal gown'], ['evening', '✨ Evening gown']]],
+  garment: ['What are we making?', [['bridal', 'Bridal gown'], ['evening', 'Evening gown']]],
   look:    ['Which look?', [['first', 'First look — the ceremony'], ['second', 'Second look — the reception'], ['both', 'Both looks']]],
-  venue:   ['Where is it held?', [['openair', '🌤 Open air'], ['indoor', '🏛 Indoor venue']]],
-  daytime: ['Time of day', [['day', '☀️ Daytime'], ['night', '🌙 Evening']]],
+  venue:   ['Where is it held?', [['openair', 'Open air'], ['indoor', 'Indoor venue']]],
+  daytime: ['Time of day', [['day', 'Daytime'], ['night', 'Evening']]],
   role:    ['Your role on the day', [['bride', 'The bride'], ['bride_sister', "Bride's sister"], ['groom_sister', "Groom's sister"],
              ['bride_friend', "Bride's friend"], ['bridesmaid', 'Bridesmaid'], ['other', 'Other']]],
 };
@@ -1171,7 +1354,7 @@ window.newChat = (topic) => {
   if (topic === 'dress') return dressBrief();
   if (topic === 'course') return courseBooking();
   const m = TOPIC_META[topic] || TOPIC_META.general;
-  modal(`<h3>${m.icon} ${m.label}</h3>
+  modal(`<h3>${m.label}</h3>
     <p class="hint sheet-lead">${esc(m.hint)}</p>
     <label>What do you need?</label>
     <input id="cSub" placeholder="${topic === 'course' ? 'Join the next round' : 'A question'}" />
@@ -1221,7 +1404,7 @@ window.readBrief = (prefix) => {
 };
 window.dressBrief = () => {
   window._briefMedia = [];
-  modal(`<h3>👗 Book an appointment</h3>
+  modal(`<h3>Book an appointment</h3>
     <p class="hint sheet-lead">Tell us about the occasion and when suits you, and we confirm your consultation.</p>
     ${briefFields(null, 'b_')}
     <div class="sec-title">Your appointment</div>
@@ -1258,10 +1441,10 @@ window.briefDel = (i) => { window._briefMedia.splice(i, 1); briefPaint(); };
 function briefPaint() {
   const g = $('#bMedia'); if (!g) return;
   g.innerHTML = window._briefMedia.map((m, i) => `<div class="scan-cell">
-      ${m.kind === 'video' ? `<video src="${esc(mediaUrl(m.file))}" muted playsinline preload="metadata"></video><span class="scan-play">▶</span>`
+      ${m.kind === 'video' ? `<video src="${esc(mediaUrl(m.file))}" muted playsinline preload="metadata"></video><span class="scan-play">${ic('play-tri')}</span>`
         : `<img src="${esc(mediaUrl(m.file))}" alt=""/>`}
       <button class="scan-del" onclick="briefDel(${i})" aria-label="Remove">✕</button>
-    </div>`).join('') || empty('No photos yet', '📷', { sm: true, hint: 'Optional' });
+    </div>`).join('') || empty('No photos yet', 'camera', { sm: true, hint: 'Optional' });
 }
 window.sendDressBrief = async () => {
   const brief = readBrief('b_');
@@ -1315,7 +1498,7 @@ function briefCard(b) {
     row('Based in', b.area),
     row('Wants to come', b.visit_date ? fmtDay(b.visit_date) + (b.visit_time ? ' · ' + b.visit_time : '') : (b.visit_time || null)),
     b.link ? `<div class="bf-row"><span class="bf-k">Inspiration</span>
-      <a class="bf-v" href="${esc(b.link)}" target="_blank" rel="noopener">Open the link ↗</a></div>` : '',
+      <a class="bf-v" href="${esc(b.link)}" target="_blank" rel="noopener">Open the link</a></div>` : '',
   ].join('');
   // a brief with nothing filled in gives nothing, so the caller can show its
   // empty-state block instead of a thin empty box
@@ -1333,15 +1516,15 @@ PAGES.chat = async (c) => {
   if (!id) return go(canApp('messages', 'view') ? 'chats' : 'help');
   const r = await GET('/api/chats/' + id);
   const m = TOPIC_META[r.thread.topic] || TOPIC_META.general;
-  c.innerHTML = luxBackdrop() + '<div class="home-lux">' +
+  c.innerHTML = '<div class="home-lux">' +
     `<div class="chat-head">
-      <div class="ct-name">${m.icon} ${esc(r.thread.subject || m.label)}</div>
+      <div class="ct-name">${esc(r.thread.subject || m.label)}</div>
       <div class="ct-sub">${esc(r.studio ? `${r.thread.user_name} · ${roleLabel(r.thread.user_role)}` : 'Dalia Bassel studio')}${r.thread.status === 'closed' ? ' · handled' : ''}</div>
     </div>
     ${briefCard(r.thread.brief)}
     <div class="chat-log" id="chatLog">${chatBubbles(r)}</div>
     <div class="composer">
-      <button class="comp-ic" onclick="chatPic(${id})" aria-label="Send a photo">📷</button>
+      <button class="comp-ic" onclick="chatPic(${id})" aria-label="Send a photo">${ic('camera')}</button>
       <textarea id="chatMsg" class="comp-in" rows="1" placeholder="Message…" oninput="growComposer(this)"></textarea>
       <button class="comp-send" id="chatSend" onclick="sendChat(${id})" aria-label="Send">↑</button>
     </div>
@@ -1378,7 +1561,7 @@ function dayLabel(s) {
   return fmtDay(day);
 }
 function chatBubbles(r) {
-  if (!r.messages.length) return empty('No messages yet', '💬', { sm: true });
+  if (!r.messages.length) return empty('No messages yet', 'message-circle', { sm: true });
   let lastDay = '', out = '';
   r.messages.forEach((x, i) => {
     const day = String(x.created_at).slice(0, 10);
@@ -1411,7 +1594,7 @@ window.BRIEF_WORD = BRIEF_WORD;
 window.courseBooking = async () => {
   let rounds = [];
   try { rounds = await GET('/api/public/rounds'); } catch (e) {}
-  modal(`<h3>🎓 Book a course</h3>
+  modal(`<h3>Book a course</h3>
     <p class="hint sheet-lead">Tell us which round suits you and we hold you a place.</p>
     <label>Which round?</label>
     <select id="cb_round">
@@ -1420,8 +1603,8 @@ window.courseBooking = async () => {
     </select>
     <label>How would you like to attend?</label>
     <select id="cb_mode">
-      <option value="onsite">🏛 In the studio</option>
-      <option value="online">💻 Online</option>
+      <option value="onsite">In the studio</option>
+      <option value="online">Online</option>
       <option value="either">Either works</option>
     </select>
     <label>When could you start?</label>

@@ -3,23 +3,28 @@ import { GET, POST, today, fmtDay, plainError, toast, STUDIO_TZ } from '../api.j
 import { attMins, fmtDur, clockIn, runningSince, shift, dayMarks, markPills, hhmmOf, getPosition } from '../shiftRules.js';
 import FormModal from '../FormModal.jsx';
 import LogHours, { hoursOffer } from '../LogHours.jsx';
+import { Ic, Pill, Empty, ErrorBlock, ListRow, Kpis } from '../ui.jsx';
 
 /* the one status pill of the app in service (pillHtml): an off day grey,
    overtime and on time green, late red */
 const PILL_KIND = { off: 'muted', over: 'ok', ok: 'ok', late: 'bad' };
 function Pills({ marks }) {
-  return <div className="d-pills">{markPills(marks).map(([k, label], i) => <span key={i} className={'pill ' + (PILL_KIND[k] || 'muted')}>{label}</span>)}</div>;
+  return <div className="d-pills">{markPills(marks).map(([k, label], i) => <Pill key={i} text={label} kind={PILL_KIND[k]} />)}</div>;
+}
+/* "Monday", for the day on a row, as weekdayName() in the app in service */
+const WEEKDAY = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function weekdayName(date) {
+  const d = new Date(String(date) + 'T12:00:00Z');
+  return isNaN(d) ? '' : WEEKDAY[d.getUTCDay()];
 }
 
-/* The page's head row, as headRow() draws it in the app in service for a page
-   that stands alone: ⊞ back to the apps, the icon on its soft tile, and the
-   20 px title. It replaces the old "‹ Back to admin" pill. */
-function Head({ title, go }) {
+/* The page's heading, as headRow() draws it in the app in service: the name
+   in the serif, large, under the top bar. The way back is the arrow in the bar
+   and Apps along the bottom. */
+function Head({ title }) {
   return (
     <div className="app-head page-head">
-      <button type="button" className="icon-btn apps-btn" onClick={() => go('apps', { legacy: true })} aria-label="Apps" title="Apps">⊞</button>
-      <span className="app-head-ic" style={{ '--c': '#e3f7ec' }} aria-hidden="true">🕒</span>
-      <h2 className="app-head-t t-page">{title}</h2>
+      <h2 className="app-head-t t-page" dir="auto">{title}</h2>
     </div>
   );
 }
@@ -46,14 +51,10 @@ export default function MyCheck({ user, cfg, go }) {
   if (!att) {
     return (
       <>
-        <Head title={user.role === 'admin' ? 'My day' : `Welcome, ${user.name}`} go={go} />
-        {loadErr ? (
-          <div className="load-error" role="alert">
-            <span className="le-ic" aria-hidden="true">⚠️</span>
-            <span className="le-t">{plainError(loadErr)}</span>
-            <button type="button" className="btn sec sm" onClick={() => { setLoadErr(null); load(); }}>Try again</button>
-          </div>
-        ) : <div className="spinner" />}
+        <Head title="My day" />
+        {loadErr
+          ? <ErrorBlock error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />
+          : <div className="spinner" />}
       </>
     );
   }
@@ -105,7 +106,7 @@ export default function MyCheck({ user, cfg, go }) {
 
   return (
     <>
-      <Head title={user.role === 'admin' ? 'My day' : `Welcome, ${user.name}`} go={go} />
+      <Head title="My day" />
 
       <div className="card checkin">
         <div className="ck-clock">{clockIn(now, STUDIO_TZ)}</div>
@@ -116,10 +117,10 @@ export default function MyCheck({ user, cfg, go }) {
         </div>
 
         {st === 'done'
-          ? <div className="ck-ring done"><span className="ic">✓</span><span className="lbl">Done</span></div>
+          ? <div className="ck-ring done"><span className="ic"><Ic name="check" /></span><span className="lbl">Done</span></div>
           : (
             <button className={'ck-ring ' + st} onClick={check} disabled={busy}>
-              <span className="ic">{st === 'out' ? '🕒' : '👋'}</span>
+              <span className="ic"><Ic name={st === 'out' ? 'clock' : 'log-out'} /></span>
               <span className="lbl">{st === 'out' ? 'Check in' : 'Check out'}</span>
             </button>
           )}
@@ -130,7 +131,7 @@ export default function MyCheck({ user, cfg, go }) {
             <div className="run-k">Working since {rec.check_in}</div>
             <div className="run-t">{runningSince(rec.check_in)}</div>
             {marks && marks.late
-              ? <div className="d-pills"><span className="pill bad">Came in {fmtDur(marks.late)} late</span></div>
+              ? <div className="d-pills"><Pill text={`Came in ${fmtDur(marks.late)} late`} kind="bad" /></div>
               : null}
           </div>
         )}
@@ -149,8 +150,8 @@ export default function MyCheck({ user, cfg, go }) {
       {/* The owner has nobody to ask — she is who the others ask — so she puts
           her own day right. Everybody else asks, and waits to be approved. */}
       {user.role === 'admin'
-        ? <button className="btn ghost sm" style={{ margin: '0 0 14px' }} onClick={() => setForm('fix')}>✎ Forgot to check in/out? Put the day right</button>
-        : <button className="btn ghost sm" style={{ margin: '0 0 14px' }} onClick={() => setForm('ask')}>🕒 Forgot to check in/out? Request a manual log</button>}
+        ? <button type="button" className="btn ghost sm ck-fix" onClick={() => setForm('fix')}><Ic name="pen" size={16} cls="ic-lead" />Forgot to check in/out? Put the day right</button>
+        : <button type="button" className="btn ghost sm ck-fix" onClick={() => setForm('ask')}><Ic name="clock" size={16} cls="ic-lead" />Forgot to check in/out? Request a manual log</button>}
 
       {form === 'fix' && (
         <FormModal heading="Put the day right" onClose={() => setForm(null)}
@@ -185,41 +186,23 @@ export default function MyCheck({ user, cfg, go }) {
 
       <div className="sec-title">This month</div>
       {/* the same two tiles kpis() draws in the app in service, class for class */}
-      <div className="kpis two">
-        <div className="kpi">
-          <div className="t-label">Late · {lateDays} day{lateDays === 1 ? '' : 's'}</div>
-          <div className={'kpi-v ' + (lateTotal ? 'bad' : 'ok')}>{fmtDur(lateTotal)}</div>
-        </div>
-        <div className="kpi">
-          <div className="t-label">Overtime</div>
-          <div className="kpi-v ok">{fmtDur(overTotal)}</div>
-        </div>
-      </div>
+      <Kpis cells={[
+        [`Late · ${lateDays} day${lateDays === 1 ? '' : 's'}`, fmtDur(lateTotal), lateTotal ? 'bad' : 'ok'],
+        ['Overtime', fmtDur(overTotal), 'ok'],
+      ]} />
 
       <div className="sec-title">Recent</div>
-      {att.length ? (
-        <div className="card list">
-          {att.slice(0, 30).map((a) => {
-            const m = dayMarks(a, cfg, user);
-            return (
-              <div className="list-row" key={a.id}>
-                <span className="lr-pic" aria-hidden="true">{a.check_out ? '✓' : (a.check_in ? '◐' : '—')}</span>
-                <div className="lr-main">
-                  <div className="lr-t">{fmtDay(a.date)}</div>
-                  <div className="lr-d">In {a.check_in || '—'} · Out {a.check_out || '—'}</div>
-                  <Pills marks={m} />
-                </div>
-                {(a.check_in && a.check_out) ? <div className="lr-amt">{fmtDur(attMins(a.check_in, a.check_out))}</div> : null}
-              </div>
-            );
-          })}
-        </div>
-      ) : (
-        <div className="empty">
-          <div className="em" aria-hidden="true">🕒</div>
-          <b className="empty-h">No records yet</b>
-        </div>
-      )}
+      {/* the day as "8 Oct · Monday", the times under it with the marks as
+          pills on their own line, the hours on the right — listRow() there */}
+      <div className="card list">
+        {att.length ? att.slice(0, 30).map((a) => (
+          <ListRow key={a.id}
+            icon={a.check_out ? 'check' : (a.check_in ? '◐' : '—')}
+            title={`${fmtDay(a.date)} · ${weekdayName(a.date)}`}
+            sub={<>In {a.check_in || '—'} · Out {a.check_out || '—'}<Pills marks={dayMarks(a, cfg, user)} /></>}
+            amount={(a.check_in && a.check_out) ? fmtDur(attMins(a.check_in, a.check_out)) : ''} />
+        )) : <Empty msg="No records yet" icon="clock" sm />}
+      </div>
     </>
   );
 }

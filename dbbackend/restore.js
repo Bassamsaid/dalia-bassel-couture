@@ -11,9 +11,9 @@ const NEEDS_RESET = 'restored:needs-a-new-password';
 // Parents before children: a fitting cannot be restored before its dress. Any
 // table in the file that is not named here is restored afterwards, in file order.
 const ORDER = [
-  'settings', 'rounds', 'groups', 'users', 'enrollments', 'vendors', 'expense_types',
+  'settings', 'rounds', 'groups', 'users', 'enrollments', 'vendors', 'expense_types', 'stock_items',
   'dresses', 'dress_fittings', 'dress_images', 'dress_updates', 'dress_payments',
-  'purchase_invoices', 'purchase_lines', 'expenses', 'expense_dresses', 'dress_hours', 'payments', 'reminders',
+  'purchase_invoices', 'purchase_lines', 'stock_moves', 'expenses', 'expense_dresses', 'dress_hours', 'payments', 'reminders',
   'videos', 'homeworks', 'submissions', 'submission_images', 'quizzes', 'quiz_questions',
   'quiz_attempts', 'notes', 'dalia_posts', 'dalia_media', 'salaries', 'salary_payments',
   'absences', 'advances', 'adjustments', 'attendance', 'attendance_requests', 'leaves',
@@ -54,6 +54,13 @@ function tablesFrom(raw) {
   // Figures the server works out on the fly, not columns
   for (const v of (tables.vendors || [])) { delete v.purchases_total; delete v.expenses_total; delete v.total; }
   for (const i of (tables.purchase_invoices || [])) { delete i.total; delete i.vendor_name; }
+  // Stock: an API-shaped backup carries the shelf as GET /api/stock gives it.
+  if (Array.isArray(tables.stock) && !tables.stock_items) { tables.stock_items = tables.stock; }
+  delete tables.stock;
+  for (const l of (tables.purchase_lines || [])) { delete l.stock_item_name; delete l.unit; delete l.dress_name; }
+  for (const i of (tables.stock_items || [])) {
+    for (const k of ['low', 'avg_cost', 'bought_qty', 'used_qty', 'written_off_qty', 'used_on_dresses', 'moves']) delete i[k];
+  }
   delete tables.about; // part of settings, not a table of its own
   return tables;
 }
@@ -134,8 +141,29 @@ async function restore(raw, { replace = false, by = null } = {}) {
   if (rp && rp.written) {
     try { await carryRolePerms(); } catch (e) { console.warn('Restored section switches could not be carried over:', e.message); }
   }
+  // The shelf's cached qty/value are rebuilt from the moves that are really
+  // there now (a restore onto a database that moved on skips taken ids).
+  if (perTable.some((x) => (x.table === 'stock_moves' || x.table === 'stock_items') && x.written)) {
+    try { await recomputeStock(); } catch (e) { console.warn('Stock totals could not be rebuilt:', e.message); }
+  }
   const needPassword = (await db.prepare('SELECT COUNT(*) c FROM users WHERE password_hash = ?').get(NEEDS_RESET)).c;
   return { tables: perTable, written, skipped, needPassword };
 }
 
-module.exports = { restore, tablesFrom, planFor, NEEDS_RESET };
+// Every stock item's qty and value, put back to what its moves add up to.
+// The moves are the truth; the item row is a cache kept so one row can be
+// locked when stock goes out (server.js, section STOCK). Run after a restore
+// and by the tests; with a transaction object it runs inside that.
+async function recomputeStock(tx) {
+  const q = tx || db;
+  const have = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stock_items','stock_moves')").all();
+  if (have.length < 2) return { items: 0 };
+  const r = await q.prepare(`UPDATE stock_items SET
+      qty = ROUND(COALESCE((SELECT SUM(m.qty) FROM stock_moves m WHERE m.item_id = stock_items.id), 0), 3),
+      value = ROUND(COALESCE((SELECT SUM(m.value) FROM stock_moves m WHERE m.item_id = stock_items.id), 0), 2)`).run();
+  // an empty shelf is worth nothing, whatever piastre the rounding left behind
+  await q.prepare('UPDATE stock_items SET value = 0 WHERE ABS(qty) < 0.0005').run();
+  return { items: r.changes };
+}
+
+module.exports = { restore, tablesFrom, planFor, NEEDS_RESET, recomputeStock };

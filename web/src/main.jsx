@@ -12,6 +12,30 @@ const PAGES = {
   mycheck: MyCheck,
 };
 
+/* Light / dark / automatic: the same choice as the app in service — the same
+   data-theme attribute on <html>, the same 'dalia_theme' key on this device,
+   the same status-bar colour (--theme-bar in public/styles.css). The little
+   script in index.html sets it before the first paint; this keeps it in step
+   when the phone switches between light and dark on "automatic", and when the
+   choice is changed under Me in the other app. */
+const THEME_KEY = 'dalia_theme';
+const darkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+function applyTheme() {
+  let p = 'auto';
+  try { const v = localStorage.getItem(THEME_KEY); if (v === 'light' || v === 'dark') p = v; } catch (e) { /* no storage: automatic */ }
+  const mode = p === 'auto' ? (darkQuery && darkQuery.matches ? 'dark' : 'light') : p;
+  document.documentElement.setAttribute('data-theme', mode);
+  // the status bar takes --theme-bar from styles.css (one place for the colour)
+  const bar = document.querySelector('meta[name="theme-color"]');
+  const v = getComputedStyle(document.documentElement).getPropertyValue('--theme-bar').trim();
+  if (bar && v) bar.setAttribute('content', v);
+}
+if (darkQuery) {
+  if (darkQuery.addEventListener) darkQuery.addEventListener('change', applyTheme); else if (darkQuery.addListener) darkQuery.addListener(applyTheme);
+}
+window.addEventListener('storage', (e) => { if (e.key === THEME_KEY || e.key === null) applyTheme(); });
+applyTheme();
+
 function App() {
   const [boot, setBoot] = useState(null);         // { user, cfg } | { error }
   const [page, setPage] = useState('mycheck');

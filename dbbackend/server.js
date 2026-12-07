@@ -1451,6 +1451,9 @@ api['DELETE /api/dresses/:id'] = async (req, res, user, url, params) => {
   // Material bought for the dress was still bought: keep the line on its invoice
   // (whose total is the sum of its lines) and just drop the dress it pointed at.
   await db.prepare('UPDATE purchase_lines SET dress_id=NULL WHERE dress_id=?').run(params.id);
+  // Stock used on it was cut and does not come back: the moves stay, and their
+  // value becomes a studio cost, "used on a removed dress" (section STOCK).
+  await db.prepare('UPDATE stock_moves SET dress_id=NULL WHERE dress_id=?').run(params.id);
   // Its share of other costs and the hours logged on it go with it: the cost
   // itself stays in the books as a general studio cost, and the hours were
   // paid in the salary anyway.
@@ -1488,6 +1491,7 @@ api['DELETE /api/dresses'] = async (req, res, user) => {
   } else {
     await db.exec('UPDATE purchase_lines SET dress_id=NULL'); // spending stays on its invoice
   }
+  await db.exec('UPDATE stock_moves SET dress_id=NULL WHERE dress_id IS NOT NULL'); // as DELETE /api/dresses/:id
   for (const t of ['dress_fittings', 'dress_images', 'dress_updates', 'dress_payments', 'expense_dresses', 'dress_hours', 'dresses']) await db.exec(`DELETE FROM ${t}`);
 
   let removed = 0;
@@ -1526,9 +1530,17 @@ async function studioSettings() {
 const dressIsOpen = (d) => !!d && d.status !== 'delivered' && !d.written_off;
 // How a dress is named to this person: its client only for someone who may see
 // clients, otherwise its number (as the dress list shows it to her).
-function dressTag(user, d) {
+const MON_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// "2026-12-07" → "7 Dec", the way the screens write a day (fmtDay)
+function dayShort(raw) {
+  const s = String(raw || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  return `${Number(s.slice(8, 10))} ${MON_SHORT[Number(s.slice(5, 7)) - 1] || ''}`.trim();
+}
+// `due: false` leaves the due date off (a stock move row already says its own day)
+function dressTag(user, d, { due = true } = {}) {
   const name = seesClients(user) && d.customer_name ? d.customer_name : 'Dress #' + d.id;
-  return d.delivery_date ? `${name} · due ${String(d.delivery_date).slice(0, 10)}` : name;
+  return due && d.delivery_date ? `${name} · due ${dayShort(d.delivery_date)}` : name;
 }
 // Was this written down within the last week? A person may take back her own
 // hours for that long; after that they are part of a dress's cost and the
@@ -1603,6 +1615,10 @@ async function priceHours(rows) {
 async function dressCostTotals() {
   const by = (rows) => { const o = {}; for (const r of rows) o[r.dress_id] = Number(r.t) || 0; return o; };
   const materials = by(await db.prepare('SELECT dress_id, SUM(amount) t FROM purchase_lines WHERE dress_id IS NOT NULL GROUP BY dress_id').all());
+  // plus stock USED on it (live uses, priced when taken; section STOCK)
+  for (const r of await db.prepare("SELECT dress_id, -SUM(value) t FROM stock_moves WHERE kind='use' AND undone_by_move IS NULL AND dress_id IS NOT NULL GROUP BY dress_id").all()) {
+    materials[r.dress_id] = (materials[r.dress_id] || 0) + (Number(r.t) || 0);
+  }
   const other = by(await db.prepare('SELECT dress_id, SUM(amount) t FROM expense_dresses GROUP BY dress_id').all());
   const hours = await priceHours(await db.prepare(`SELECT dress_id, user_id, substr(date,1,7) month, SUM(minutes) minutes,
       SUM(CASE WHEN rate IS NOT NULL THEN minutes * rate ELSE 0 END) / 60.0 frozen,
@@ -1629,6 +1645,16 @@ api['GET /api/dresses/:id/costs'] = async (req, res, user, url, params) => {
       COALESCE(pi.invoice_date, substr(pi.created_at,1,10)) date, pi.image
     FROM purchase_lines l JOIN purchase_invoices pi ON pi.id=l.invoice_id
     WHERE l.dress_id=? ORDER BY date DESC, l.id`).all(d.id);
+  for (const x of materials) x.source = 'purchase';
+  // stock taken onto the dress, each at the price stored when it was taken
+  const today = studioNow().date;
+  const fromStock = (await db.prepare(`SELECT m.*, i.name, i.variant, i.unit, u.name by_name FROM stock_moves m
+      JOIN stock_items i ON i.id=m.item_id LEFT JOIN users u ON u.id=m.created_by
+    WHERE m.dress_id=? AND m.kind='use' AND m.undone_by_move IS NULL ORDER BY m.date DESC, m.id DESC`).all(d.id)).map((m) => ({
+    source: 'stock', move_id: m.id, item_id: m.item_id, item: m.name, variant: m.variant, qty: q3(-m.qty), unit: m.unit,
+    unit_cost: m.unit_cost, amount: cents(-m.value), date: m.date, day: m.day, by_name: m.by_name || 'Removed person',
+    can_undo: !undoProblem(user, m, [], null, today),
+  }));
   // each share with the cost it came from, and how much of that cost is
   // already on dresses (this one included), so the screen can offer the rest
   const other = await db.prepare(`SELECT s.id share_id, s.expense_id, e.type, e.note,
@@ -1660,7 +1686,9 @@ api['GET /api/dresses/:id/costs'] = async (req, res, user, url, params) => {
     rate: seesPay && g.paidMin ? cents(g.cost / (g.paidMin / 60)) : null,
     cost: seesPay ? cents(g.cost) : null,
   }));
-  const tMat = cents(materials.reduce((a, x) => a + (Number(x.amount) || 0), 0));
+  const tStock = cents(fromStock.reduce((a, x) => a + (Number(x.amount) || 0), 0));
+  const tMat = cents(materials.reduce((a, x) => a + (Number(x.amount) || 0), 0) + tStock);
+  materials.push(...fromStock);
   const tOther = cents(other.reduce((a, x) => a + (Number(x.amount) || 0), 0));
   // the unrounded sum, rounded once, exactly as the dress list does it, so the
   // list and this tab never differ by a piastre
@@ -1674,7 +1702,7 @@ api['GET /api/dresses/:id/costs'] = async (req, res, user, url, params) => {
     id: d.id, price: Number(d.price) || 0, paid, sold_for: soldFor, written_off: !!d.written_off,
     materials, other, labour, team, sees_pay: seesPay,
     labour_entries: entries.map((e) => ({ id: e.id, user_id: e.user_id, name: e.name || 'Removed person', date: e.date, minutes: e.minutes, note: e.note })),
-    totals: { materials: tMat, other: tOther, labour: tLab, cost, profit, margin: soldFor > 0 ? Math.round((profit / soldFor) * 1000) / 10 : null },
+    totals: { materials: tMat, materials_from_stock: tStock, other: tOther, labour: tLab, cost, profit, margin: soldFor > 0 ? Math.round((profit / soldFor) * 1000) / 10 : null },
   });
 };
 
@@ -1753,6 +1781,7 @@ api['PUT /api/purchase-lines/:id/split'] = async (req, res, user, url, params) =
   if (!need(user, res, 'purchases', 'edit')) return;
   const line = await db.prepare('SELECT * FROM purchase_lines WHERE id=?').get(params.id);
   if (!line) return send(res, 404, { error: 'not found' });
+  if (line.stock_item_id) return send(res, 400, { error: 'A stock line is used dress by dress from Stock' });
   const total = cents(line.amount);
   if (!(total > 0)) return send(res, 400, { error: 'This line has no amount to split' });
   const b = await readBody(req);
@@ -1883,15 +1912,22 @@ api['DELETE /api/dress-hours/:id'] = async (req, res, user, url, params) => {
    may see clients. For somebody who works here it also says how long she has
    been in today and how much of that is already logged, so check-out can
    offer the rest. */
-api['GET /api/my-dresses-to-log'] = async (req, res, user) => {
+api['GET /api/my-dresses-to-log'] = async (req, res, user, url) => {
   if (!requireAuth(user, res)) return;
+  // ?delivered=1 (Use from stock): delivered dresses too, after the open ones —
+  // a dress that comes back for a late alteration may take stock (decision c).
+  // A written-off dress is closed either way.
+  const withDelivered = !!(url && url.searchParams && url.searchParams.get('delivered') === '1');
   const rows = await db.prepare(`SELECT id, customer_name, delivery_date, status, assigned_to, cover_image FROM dresses
-    WHERE COALESCE(status,'open') <> 'delivered' AND COALESCE(written_off,0) = 0
-    ORDER BY (assigned_to = ?) DESC, delivery_date IS NULL, delivery_date, id DESC`).all(user.id);
-  const dresses = rows.map((d) => ({
-    id: d.id, label: dressTag(user, d), delivery_date: d.delivery_date, status: d.status || 'open',
-    mine: d.assigned_to === user.id, cover_image: d.cover_image,
-  }));
+    WHERE ${withDelivered ? '1=1' : "COALESCE(status,'open') <> 'delivered'"} AND COALESCE(written_off,0) = 0
+    ORDER BY (COALESCE(status,'open') = 'delivered'), (assigned_to = ?) DESC, delivery_date IS NULL, delivery_date, id DESC`).all(user.id);
+  const dresses = rows.map((d) => {
+    const delivered = d.status === 'delivered';
+    return {
+      id: d.id, label: delivered ? `${dressTag(user, d, { due: false })} · delivered` : dressTag(user, d), delivery_date: d.delivery_date, status: d.status || 'open',
+      mine: d.assigned_to === user.id, cover_image: d.cover_image, delivered,
+    };
+  });
   let today = null;
   if (EMPLOYEE_ROLES.includes(user.role)) {
     const { date, time } = studioNow();
@@ -3092,7 +3128,7 @@ api['GET /api/purchases'] = async (req, res, user) => {
   const invs = await db.prepare(`SELECT pi.*, (SELECT name FROM vendors WHERE id=pi.vendor_id) vendor_name,
     (SELECT name FROM users WHERE id=pi.paid_by) paid_by_name FROM purchase_invoices pi ORDER BY pi.id DESC`).all();
   for (const inv of invs) {
-    inv.lines = dressLabels(user, await db.prepare('SELECT l.*, (SELECT customer_name FROM dresses WHERE id=l.dress_id) dress_name FROM purchase_lines l WHERE l.invoice_id=?').all(inv.id));
+    inv.lines = dressLabels(user, await db.prepare(`SELECT l.*, (SELECT customer_name FROM dresses WHERE id=l.dress_id) dress_name, si.name stock_item_name, si.variant stock_item_variant, si.unit FROM purchase_lines l LEFT JOIN stock_items si ON si.id=l.stock_item_id WHERE l.invoice_id=?`).all(inv.id));
     inv.total = inv.lines.reduce((a, x) => a + (x.amount || 0), 0);
   }
   send(res, 200, invs);
@@ -3104,14 +3140,31 @@ api['POST /api/purchases'] = async (req, res, user) => {
   // nobody and never reaches a vendor's report
   const shopName = String(b.shop || '').trim();
   if (!b.vendor_id && !shopName) return send(res, 400, { error: 'a vendor or a shop name is required' });
+  // Lines are checked before anything is written: one bad "To stock" line and
+  // nothing at all is filed. A stock line's amount is qty × unit price.
+  const asked = [];
+  for (const li of (Array.isArray(b.lines) ? b.lines : [])) {
+    if (li && li.to === 'stock') {
+      const l = await purchaseLineAsked(li);
+      if (l.error) return send(res, 400, { error: l.error });
+      asked.push(l);
+    } else if (li && (li.dress_id || li.amount)) asked.push(await purchaseLineAsked(li));
+  }
   const img = await maybeImage(b.image);
   const vid = b.vendor_id || await vendorIdForShop(b.shop); // a typed shop that is already a supplier
-  const r = await db.prepare('INSERT INTO purchase_invoices (shop,vendor_id,image,note,invoice_date,created_by,paid_by) VALUES (?,?,?,?,?,?,?)').run(b.shop || null, vid, img, b.note || null, b.invoice_date || null, user.id, b.paid_by || null);
-  const invId = r.lastInsertRowid;
-  for (const li of (Array.isArray(b.lines) ? b.lines : [])) {
-    if (li && (li.dress_id || li.amount)) await db.prepare('INSERT INTO purchase_lines (invoice_id,dress_id,item,amount) VALUES (?,?,?,?)').run(invId, li.dress_id || null, li.item || null, cents(li.amount));
-  }
-  send(res, 200, { id: invId });
+  // The invoice, its lines and the stock they put on the shelf: one transaction.
+  return stockSend(res, async () => {
+    const invId = await stockTx(async (tx) => {
+      const r = await tx.prepare('INSERT INTO purchase_invoices (shop,vendor_id,image,note,invoice_date,created_by,paid_by) VALUES (?,?,?,?,?,?,?)').run(b.shop || null, vid, img, b.note || null, b.invoice_date || null, user.id, b.paid_by || null);
+      const id = r.lastInsertRowid;
+      for (const l of asked) {
+        if (l.stock) await writeStockLine(tx, id, l, invoiceDay(b.invoice_date), user);
+        else await tx.prepare('INSERT INTO purchase_lines (invoice_id,dress_id,item,amount) VALUES (?,?,?,?)').run(id, l.dress_id || null, l.item || null, l.amount);
+      }
+      return id;
+    });
+    send(res, 200, { id: invId });
+  });
 };
 api['PUT /api/purchases/:id'] = async (req, res, user, url, params) => {
   if (!need(user, res, 'purchases', 'edit')) return;
@@ -3129,10 +3182,56 @@ api['PUT /api/purchase-lines/:id'] = async (req, res, user, url, params) => {
   const b = await readBody(req);
   const line = await db.prepare('SELECT * FROM purchase_lines WHERE id=?').get(params.id);
   if (!line) return send(res, 404, { error: 'not found' });
-  await db.prepare('UPDATE purchase_lines SET dress_id=?,item=?,amount=? WHERE id=?')
-    // money is kept to the piastre, so a split later adds back up exactly
-    .run(b.dress_id === null ? null : (b.dress_id ?? line.dress_id), b.item ?? line.item, b.amount == null ? line.amount : cents(b.amount), params.id);
-  send(res, 200, { ok: true });
+  const toStock = b.to === 'stock';
+  const stockEdit = line.stock_item_id && (b.qty !== undefined || b.unit_price !== undefined || b.stock_item_id !== undefined);
+  const toDress = line.stock_item_id && (b.to === 'dress' || (b.dress_id !== undefined && b.dress_id !== null));
+  if (!line.stock_item_id && !toStock) {
+    // a dress (or general) line: exactly as it always was
+    await db.prepare('UPDATE purchase_lines SET dress_id=?,item=?,amount=? WHERE id=?')
+      // money is kept to the piastre, so a split later adds back up exactly
+      .run(b.dress_id === null ? null : (b.dress_id ?? line.dress_id), b.item ?? line.item, b.amount == null ? line.amount : cents(b.amount), params.id);
+    return send(res, 200, { ok: true });
+  }
+  if (line.stock_item_id && !toDress && !stockEdit && !toStock) {
+    // only the words on a stock line
+    if (b.item !== undefined) await db.prepare('UPDATE purchase_lines SET item=? WHERE id=?').run(b.item || line.item, line.id);
+    return send(res, 200, { ok: true });
+  }
+  const inv = await db.prepare('SELECT invoice_date FROM purchase_invoices WHERE id=?').get(line.invoice_id);
+  let l = null;
+  if (!toDress) {
+    // the stock line as it will be: what was sent over what it was
+    // What was paid stays what it was unless a new amount is sent — or a new
+    // price per unit, which is a new amount (qty × price). Turning a dress
+    // line into a stock line moves money already spent, so a price that does
+    // not add up to that line's amount is refused rather than quietly
+    // changing vendor spend, the float and the books.
+    const amountSent = b.amount !== undefined && b.amount !== null && b.amount !== '';
+    const amountAsk = amountSent ? b.amount : (b.unit_price !== undefined ? undefined : line.amount);
+    l = await purchaseLineAsked({
+      to: 'stock', stock_item_id: b.stock_item_id ?? line.stock_item_id,
+      qty: b.qty ?? line.qty, unit_price: b.unit_price ?? line.unit_price, amount: amountAsk,
+      item: b.item !== undefined ? b.item : (line.stock_item_id && (b.stock_item_id == null || Number(b.stock_item_id) === line.stock_item_id) ? line.item : null),
+    });
+    if (l.error) return send(res, 400, { error: l.error });
+    if (!line.stock_item_id && !amountSent && Math.abs(l.amount - cents(line.amount)) >= 0.005) {
+      return send(res, 400, { error: `Quantity × price makes ${l.amount}, but this line paid ${cents(line.amount)} — send what was paid (amount) instead` });
+    }
+  }
+  return stockSend(res, async () => {
+    await stockTx(async (tx) => {
+      const cur = await tx.prepare('SELECT * FROM purchase_lines WHERE id=?').get(line.id);
+      if (!cur) throw new StockErr(404, { error: 'not found' });
+      if (cur.stock_item_id) await unstockLine(tx, cur, user); // the old 'in' comes back off the shelf first
+      if (toDress) {
+        await tx.prepare('UPDATE purchase_lines SET dress_id=?, item=?, amount=?, stock_item_id=NULL, qty=NULL, unit_price=NULL, stock_move_id=NULL WHERE id=?')
+          .run(b.dress_id || null, b.item ?? cur.item, b.amount == null ? cur.amount : cents(b.amount), cur.id);
+      } else {
+        await writeStockLine(tx, cur.invoice_id, l, invoiceDay(inv && inv.invoice_date), user, cur.id);
+      }
+    });
+    send(res, 200, { ok: true });
+  });
 };
 // Items are added to and taken off an invoice after the fact — a forgotten roll
 // of tulle, a line entered twice. The invoice total is the sum of its lines, so
@@ -3140,22 +3239,645 @@ api['PUT /api/purchase-lines/:id'] = async (req, res, user, url, params) => {
 api['POST /api/purchases/:id/lines'] = async (req, res, user, url, params) => {
   if (!need(user, res, 'purchases', 'edit')) return;
   const b = await readBody(req);
-  if (!await db.prepare('SELECT id FROM purchase_invoices WHERE id=?').get(params.id)) return send(res, 404, { error: 'not found' });
+  const inv = await db.prepare('SELECT id, invoice_date FROM purchase_invoices WHERE id=?').get(params.id);
+  if (!inv) return send(res, 404, { error: 'not found' });
+  if (b.to === 'stock') {
+    const l = await purchaseLineAsked(b);
+    if (l.error) return send(res, 400, { error: l.error });
+    return stockSend(res, async () => {
+      const id = await stockTx((tx) => writeStockLine(tx, inv.id, l, invoiceDay(inv.invoice_date), user));
+      send(res, 200, { id });
+    });
+  }
   const r = await db.prepare('INSERT INTO purchase_lines (invoice_id,dress_id,item,amount) VALUES (?,?,?,?)')
     .run(params.id, b.dress_id || null, b.item || null, cents(b.amount));
   send(res, 200, { id: r.lastInsertRowid });
 };
+// A stock line takes its stock back off the shelf with it — refused (and
+// nothing deleted) when some of it may already have been used.
 api['DELETE /api/purchase-lines/:id'] = async (req, res, user, url, params) => {
   if (!need(user, res, 'purchases', 'edit')) return;
-  await db.prepare('DELETE FROM purchase_lines WHERE id=?').run(params.id);
-  send(res, 200, { ok: true });
+  const line = await db.prepare('SELECT * FROM purchase_lines WHERE id=?').get(params.id);
+  if (!line || !line.stock_item_id) {
+    await db.prepare('DELETE FROM purchase_lines WHERE id=?').run(params.id);
+    return send(res, 200, { ok: true });
+  }
+  return stockSend(res, async () => {
+    await stockTx(async (tx) => {
+      const cur = await tx.prepare('SELECT * FROM purchase_lines WHERE id=?').get(line.id);
+      if (!cur) return;
+      await unstockLine(tx, cur, user);
+      await tx.prepare('DELETE FROM purchase_lines WHERE id=?').run(cur.id);
+    });
+    send(res, 200, { ok: true });
+  });
 };
 api['DELETE /api/purchases/:id'] = async (req, res, user, url, params) => {
   if (!need(user, res, 'purchases', 'edit')) return;
-  await db.prepare('DELETE FROM purchase_lines WHERE invoice_id=?').run(params.id);
-  await db.prepare('DELETE FROM purchase_invoices WHERE id=?').run(params.id);
+  const hasStock = (await db.prepare('SELECT COUNT(*) c FROM purchase_lines WHERE invoice_id=? AND stock_item_id IS NOT NULL').get(params.id)).c;
+  if (!hasStock) {
+    await db.prepare('DELETE FROM purchase_lines WHERE invoice_id=?').run(params.id);
+    await db.prepare('DELETE FROM purchase_invoices WHERE id=?').run(params.id);
+    return send(res, 200, { ok: true });
+  }
+  return stockSend(res, async () => {
+    await stockTx(async (tx) => {
+      for (const l of await tx.prepare('SELECT * FROM purchase_lines WHERE invoice_id=? AND stock_item_id IS NOT NULL ORDER BY id DESC').all(params.id)) await unstockLine(tx, l, user);
+      await tx.prepare('DELETE FROM purchase_lines WHERE invoice_id=?').run(params.id);
+      await tx.prepare('DELETE FROM purchase_invoices WHERE id=?').run(params.id);
+    });
+    send(res, 200, { ok: true });
+  });
+};
+
+// ================= STOCK (a shelf between the shop and the dress) =================
+// The accounting, in one place:
+// - Buying into stock is money out the day it is bought. The invoice line
+//   keeps its `amount` (= qty × unit price, worked out here), so vendor spend
+//   (vendorPurchases), the float (floatFor, through purchase_invoices.paid_by)
+//   and the cash statement of GET /api/books (materials per month = invoice
+//   lines) count it exactly as before, with no change there. It is NOT a
+//   dress cost.
+// - A dress's materials = purchase lines put on it (as before) + stock USED on
+//   it. A use is priced at the item's weighted average cost at that moment
+//   (value ÷ qty on the shelf) and that price is stored on the move, so later
+//   buys at other prices never rewrite what an earlier dress cost.
+// - What is still on the shelf (qty × average = stock_items.value) is an
+//   asset, shown on the Stock screen; it is not a cost of anything yet.
+// - A count fix that takes stock away (waste, lost, returned to shop, counted
+//   wrong) is a studio cost, not a dress cost; one that adds (found extra) is
+//   a gain (a negative cost). It shows under Studio costs (GET
+//   /api/stock/writeoffs) and in the books' "worth" view. It is never written
+//   into `expenses`: that would count the same money twice in the cash
+//   statement and move nobody's float. Stock used on a dress that was later
+//   deleted is treated the same way (the material was cut and is gone).
+// - Opening counts move no money (it was paid for before the app kept stock);
+//   their value becomes a dress cost when used.
+// So every piastre spent into stock is, in the worth view, in exactly one
+// place: on a dress, written off as a studio cost, or still on the shelf:
+//   opening + bought − used − written_off == on hand   (per item and in total)
+// and stock_items.qty/value always equal the sum of that item's moves.
+//
+// Moves are never edited or deleted. A mistake is reversed by an 'undo' move
+// (qty and value exactly opposite) and the reversed move is marked
+// undone_by_move; "live" = not undone and not itself an undo.
+//
+// Every write runs in ONE write transaction with a compare-and-set on the
+// item row (UPDATE … WHERE qty = what was just read), and, inside this
+// process, one at a time (stockTx), so two people at once can never take more
+// than is left.
+const STOCK_UNITS = ['m', 'piece', 'kg', 'spool', 'roll', 'yard'];
+const STOCK_WHOLE = new Set(['piece', 'spool', 'roll']);
+const STOCK_CATS = ['fabric', 'lace', 'tulle', 'beads', 'thread', 'notions', 'other'];
+const STOCK_REASONS = ['waste', 'lost', 'returned', 'counted_wrong', 'found_extra'];
+const STOCK_EPS = 0.0005;
+const q3 = (x) => Math.round((Number(x) || 0) * 1000) / 1000;
+const r4 = (x) => Math.round((Number(x) || 0) * 10000) / 10000;
+const isEmployee = (u) => !!u && EMPLOYEE_ROLES.includes(u.role);
+// Who sees the shelf (quantities, names, who and when): the workroom.
+const seesStock = (u) => can(u, 'dresses', 'view') || can(u, 'purchases', 'view');
+// Who sees what it is worth: buyers, or whoever has the money flag.
+const seesStockMoney = (u) => can(u, 'purchases', 'view') || seesMoney(u);
+// Who runs the shelf: items, opening counts, count fixes, any undo — admin
+// and managers (decision): a buyer (purchases Edit), or someone who runs the
+// dresses (dresses Edit: managers have it, staff do not). Kept apart from
+// Purchases on purpose: a studio that hides Purchases from its managers still
+// lets them fix counts and add materials. BUYING into stock is a purchase and
+// stays on purchases Edit (POST /api/purchases).
+const managesStock = (u) => can(u, 'purchases', 'edit') || (isEmployee(u) && can(u, 'dresses', 'edit'));
+const STOCK_MONEY_KEYS = ['unit_cost', 'value', 'value_after', 'avg_cost', 'amount', 'cost', 'unit_price'];
+// Without stock money, every figure in EGP goes; quantities stay.
+function stockView(user, o) {
+  if (seesStockMoney(user)) return o;
+  const strip = (x) => {
+    if (Array.isArray(x)) return x.map(strip);
+    if (x && typeof x === 'object') {
+      const out = {};
+      for (const [k, v] of Object.entries(x)) if (!STOCK_MONEY_KEYS.includes(k)) out[k] = strip(v);
+      return out;
+    }
+    return x;
+  };
+  return strip(o);
+}
+class StockErr extends Error {
+  constructor(code, body) { super(body.error || 'stock'); this.code = code; this.body = body; }
+}
+const STOCK_RACE = 'STOCK_RACE';
+// One stock write at a time in this process (writers would otherwise wait on
+// SQLite's lock synchronously); a race with another process is caught by the
+// compare-and-set and retried with a fresh read.
+let stockChain = Promise.resolve();
+function stockTx(fn) {
+  const run = stockChain.then(async () => {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try { return await db.transaction(fn); }
+      catch (e) {
+        const busy = e && (e.message === STOCK_RACE || /SQLITE_BUSY|database is locked/i.test(String(e.code || '') + ' ' + String(e.message || '')));
+        if (!busy) throw e;
+        await new Promise((r) => setTimeout(r, 20 + Math.random() * 60 * (attempt + 1)));
+      }
+    }
+    throw new StockErr(409, { error: 'Somebody changed this item at the same moment — try again' });
+  });
+  stockChain = run.catch(() => {});
+  return run;
+}
+// Answers a StockErr as itself; anything else is a real failure.
+async function stockSend(res, fn) {
+  try { return await fn(); }
+  catch (e) { if (e instanceof StockErr) return send(res, e.code, e.body); throw e; }
+}
+// Upper limits: nothing a studio buys or counts comes near them, and they keep
+// every product (qty × price) a finite number of piastres.
+const STOCK_MAX_QTY = 100000;
+const STOCK_MAX_PRICE = 10000000;
+const STOCK_MAX_AMOUNT = 1000000000;
+// A number as sent: a JSON number or a numeric string — never true, [2] or {}.
+function numIn(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  if (typeof raw === 'string' && /^\s*[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?\s*$/i.test(raw)) return Number(raw);
+  return NaN;
+}
+// A price per unit (or cost per unit): zero or more, at most STOCK_MAX_PRICE.
+function stockPrice(raw) {
+  const p = numIn(raw);
+  if (!Number.isFinite(p) || p < 0 || p > STOCK_MAX_PRICE) return null;
+  return p;
+}
+// A note on a move: text only, at most 300 characters.
+const stockNote = (x) => (typeof x === 'string' ? x.trim().slice(0, 300) || null : null);
+// An id as sent: a whole number above zero, else null.
+const stockId = (x) => { const n = typeof x === 'number' || typeof x === 'string' ? Number(x) : NaN; return Number.isInteger(n) && n > 0 ? n : null; };
+const unitWord = (u, q) => (u === 'm' ? 'm' : u === 'piece' ? (Math.abs(q) === 1 ? 'piece' : 'pieces') : u === 'kg' ? 'kg' : u === 'yard' ? (Math.abs(q) === 1 ? 'yard' : 'yards') : (Math.abs(q) === 1 ? u : u + 's'));
+// A quantity as typed, checked against the item's unit.
+function stockQty(raw, unit, { zero = false } = {}) {
+  const n = numIn(raw);
+  if (!Number.isFinite(n)) return { error: 'Enter a quantity' };
+  if (Math.abs(n) > STOCK_MAX_QTY) return { error: `At most ${STOCK_MAX_QTY.toLocaleString('en-US')} at a time` };
+  const q = q3(n);
+  if (zero ? q < 0 : !(q > 0)) return { error: zero ? 'The count cannot be below zero' : 'The quantity must be above zero' };
+  if (STOCK_WHOLE.has(unit) && Math.abs(q - Math.round(q)) > STOCK_EPS) return { error: 'Whole pieces only' };
+  return { q };
+}
+// What taking q out of this item costs: its weighted average, and the whole
+// remaining value when it empties the shelf (no piastre left on an empty shelf).
+function stockOut(item, q) {
+  const qty = Number(item.qty) || 0, value = Number(item.value) || 0;
+  const unit_cost = qty > 0 ? r4(value / qty) : null;
+  if (Math.abs(q - qty) < STOCK_EPS) return { cost: cents(value), unit_cost };
+  return { cost: cents(qty > 0 ? (q * value) / qty : 0), unit_cost };
+}
+const LIVE = "undone_by_move IS NULL AND kind <> 'undo'";
+async function readItem(q, id) {
+  return q.prepare('SELECT * FROM stock_items WHERE id=?').get(id);
+}
+// The one guarded write: item row (compare-and-set on the qty just read) and
+// its move, inside the caller's transaction. m.qty / m.value are signed.
+async function stockMove(tx, item, m, user) {
+  // an archived item holds nothing: stock never goes back onto it (an undo
+  // of a use, a count, a purchase) until it is brought back
+  if (m.qty > 0 && !item.active) throw new StockErr(409, { error: 'This material is archived — bring it back first' });
+  let newQty = q3((Number(item.qty) || 0) + m.qty);
+  let value = cents(m.value);
+  if (newQty < -STOCK_EPS) throw new StockErr(409, { error: `Only ${q3(item.qty)} ${unitWord(item.unit, item.qty)} left`, left: q3(item.qty), unit: item.unit });
+  if (Math.abs(newQty) < STOCK_EPS) { newQty = 0; value = cents(-(Number(item.value) || 0)); }
+  const newValue = newQty === 0 ? 0 : cents((Number(item.value) || 0) + value);
+  const r = await tx.prepare("UPDATE stock_items SET qty=?, value=?, updated_at=datetime('now') WHERE id=? AND qty=?")
+    .run(newQty, newValue, item.id, item.qty);
+  if (r.changes !== 1) throw new Error(STOCK_RACE);
+  const ins = await tx.prepare(`INSERT INTO stock_moves (item_id,kind,qty,value,unit_cost,qty_after,value_after,dress_id,purchase_line_id,reason,note,date,day,undo_of,created_by)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(item.id, m.kind, q3(m.qty), value, m.unit_cost ?? null, newQty, newValue,
+    m.dress_id || null, m.purchase_line_id || null, m.reason || null, m.note || null, m.date || studioNow().date, studioNow().date, m.undo_of || null, user.id);
+  item.qty = newQty; item.value = newValue; // later moves in the same transaction see this
+  return { move_id: ins.lastInsertRowid, qty_after: newQty, value_after: newValue, value };
+}
+// Can this person reverse this move? null = yes, else why not. The same
+// function feeds can_undo on every screen and the undo endpoint, so the button
+// and the server never disagree. `later` = the item's moves (any order).
+function undoProblem(user, m, later, item, today = studioNow().date) {
+  if (m.kind === 'undo') return { code: 400, error: 'An undo cannot be undone — do the thing again instead' };
+  if (m.undone_by_move) return { code: 409, error: 'This was already undone' };
+  if (m.kind === 'in') return { code: 409, error: 'This came from a purchase — change the purchase instead' };
+  if (m.kind === 'use') {
+    if (!managesStock(user)) {
+      if (!isEmployee(user) || m.created_by !== user.id) return { code: 403, error: 'Only your own — ask Dalia or a manager' };
+      if (m.day !== today) return { code: 403, error: 'Only the same day — ask Dalia or a manager' };
+    }
+  } else if (!managesStock(user)) return { code: 403, error: 'Only Dalia or a manager can undo this' };
+  if (m.qty < 0 && item && item.active !== undefined && !item.active) return { code: 409, error: 'This material is archived — bring it back first' };
+  if (m.qty > 0) {
+    const used = (later || []).some((x) => x.item_id === m.item_id && x.id > m.id && (x.kind === 'use' || x.kind === 'adjust') && !x.undone_by_move);
+    if (used || (item && q3(item.qty - m.qty) < -STOCK_EPS)) return { code: 409, error: 'Some of it has been used since — fix the count instead' };
+  }
+  return null;
+}
+// Reverse one move exactly (inside the caller's transaction): the stock and
+// the value it moved go back to the piastre, so a dress loses exactly what it
+// got. `force` skips the person's rights (a purchase edit has its own).
+async function reverseMove(tx, moveId, user, note, { force = false } = {}) {
+  const m = await tx.prepare('SELECT * FROM stock_moves WHERE id=?').get(moveId);
+  if (!m) throw new StockErr(404, { error: 'not found' });
+  const item = await readItem(tx, m.item_id);
+  const later = m.qty > 0 ? await tx.prepare(`SELECT id,item_id,kind,undone_by_move FROM stock_moves WHERE item_id=? AND id>? AND kind IN ('use','adjust') AND undone_by_move IS NULL`).all(m.item_id, m.id) : [];
+  const p = undoProblem(force ? { role: 'admin', _rights: rights.presetFor('admin') } : user, force && m.kind === 'in' ? { ...m, kind: 'opening' } : m, later, item);
+  if (p) throw new StockErr(p.code, { error: p.error });
+  const out = await stockMove(tx, item, { kind: 'undo', qty: -m.qty, value: -m.value, unit_cost: m.unit_cost, dress_id: m.dress_id, purchase_line_id: m.purchase_line_id, note: note || null, date: studioNow().date, undo_of: m.id }, user);
+  const r = await tx.prepare("UPDATE stock_moves SET undone_by_move=?, undone_at=datetime('now'), undone_by=? WHERE id=? AND undone_by_move IS NULL").run(out.move_id, user.id, m.id);
+  if (r.changes !== 1) throw new Error(STOCK_RACE);
+  return { undo_move_id: out.move_id, qty_after: out.qty_after, value_after: out.value_after };
+}
+// A date someone picked for a move: a real day, not one still to come.
+function stockDate(raw, { maxBack = null } = {}) {
+  const today = studioNow().date;
+  if (raw == null || raw === '') return { date: today };
+  if (!isDay(raw)) return { error: 'Pick a real date' };
+  if (raw > today) return { error: 'Not a day still to come' };
+  if (maxBack != null) {
+    const back = new Date(Date.parse(today + 'T00:00:00Z') - maxBack * 86400000).toISOString().slice(0, 10);
+    if (raw < back) return { error: `Only the last ${maxBack} days — ask Dalia or a manager for an older one` };
+  }
+  return { date: raw };
+}
+// Item fields as sent, checked. `cur` = the item being edited (null = new).
+function stockItemFields(b, cur) {
+  const out = {};
+  if (!cur || b.name !== undefined) {
+    const name = String(b.name ?? '').trim();
+    if (!name || name.length > 80) return { error: 'A name of 1 to 80 characters' };
+    out.name = name;
+  }
+  if (b.variant !== undefined) {
+    const v = b.variant == null ? '' : String(b.variant).trim();
+    if (v.length > 60) return { error: 'The colour / kind is at most 60 characters' };
+    out.variant = v || null;
+  }
+  if (!cur || b.category !== undefined) {
+    if (!STOCK_CATS.includes(b.category)) return { error: 'Pick a category' };
+    out.category = b.category;
+  }
+  if (!cur || b.unit !== undefined) {
+    if (!STOCK_UNITS.includes(b.unit)) return { error: 'Pick a unit: ' + STOCK_UNITS.join(', ') };
+    out.unit = b.unit;
+  }
+  if (b.warn_level !== undefined) {
+    if (b.warn_level === null || b.warn_level === '') out.warn_level = null;
+    else {
+      const w = numIn(b.warn_level);
+      if (!Number.isFinite(w) || w < 0 || w > STOCK_MAX_QTY) return { error: 'The warn level is a number, zero or more' };
+      out.warn_level = q3(w);
+    }
+  }
+  if (b.note !== undefined) out.note = b.note == null ? null : String(b.note).slice(0, 500);
+  return { fields: out };
+}
+// Per-item figures from the live moves, for the list and the item page.
+async function stockFigures(ids) {
+  const fig = {};
+  if (!ids.length) return fig;
+  const rows = await db.prepare(`SELECT item_id,
+      SUM(CASE WHEN kind IN ('opening','in') THEN qty ELSE 0 END) bought_qty,
+      -SUM(CASE WHEN kind='use' THEN qty ELSE 0 END) used_qty,
+      -SUM(CASE WHEN kind='adjust' THEN qty ELSE 0 END) written_off_qty,
+      COUNT(DISTINCT CASE WHEN kind='use' THEN dress_id END) used_on_dresses
+    FROM stock_moves WHERE ${LIVE} AND item_id IN (${ids.map(() => '?').join(',')}) GROUP BY item_id`).all(...ids);
+  for (const r of rows) fig[r.item_id] = r;
+  return fig;
+}
+function itemShape(i, f) {
+  const qty = q3(i.qty);
+  return {
+    id: i.id, name: i.name, variant: i.variant, category: i.category, unit: i.unit, photo: i.photo, note: i.note,
+    warn_level: i.warn_level, active: i.active ? 1 : 0, qty,
+    low: i.warn_level != null && qty <= Number(i.warn_level) + STOCK_EPS,
+    bought_qty: q3(f ? f.bought_qty : 0), used_qty: q3(f ? f.used_qty : 0), written_off_qty: q3(f ? f.written_off_qty : 0),
+    used_on_dresses: f ? Number(f.used_on_dresses) || 0 : 0,
+    avg_cost: qty > 0 ? cents(i.value / qty) : null, value: cents(i.value),
+  };
+}
+
+api['GET /api/stock'] = async (req, res, user, url) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const where = [];
+  const a = [];
+  if (url.searchParams.get('archived') !== '1') where.push('active=1');
+  const cat = url.searchParams.get('category');
+  if (cat) { where.push('category=?'); a.push(cat); }
+  const q = String(url.searchParams.get('q') || '').trim();
+  if (q) { where.push("(name LIKE ? OR COALESCE(variant,'') LIKE ? OR COALESCE(note,'') LIKE ?)"); a.push(`%${q}%`, `%${q}%`, `%${q}%`); }
+  const rows = await db.prepare(`SELECT * FROM stock_items ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`).all(...a);
+  const fig = await stockFigures(rows.map((r) => r.id));
+  const items = rows.map((r) => itemShape(r, fig[r.id]))
+    .sort((x, y) => (y.low - x.low) || (x.name < y.name ? -1 : x.name > y.name ? 1 : x.id - y.id));
+  const totals = { value: cents(items.reduce((s, i) => s + i.value, 0)), low_count: items.filter((i) => i.low && i.active).length, count: items.length };
+  send(res, 200, stockView(user, { items, totals }));
+};
+api['GET /api/stock/low'] = async (req, res, user) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const items = await db.prepare(`SELECT id, name, variant, qty, unit, warn_level FROM stock_items
+    WHERE active=1 AND warn_level IS NOT NULL AND qty <= warn_level + ${STOCK_EPS} ORDER BY qty / NULLIF(warn_level,0), name`).all();
+  for (const i of items) i.qty = q3(i.qty);
+  send(res, 200, { count: items.length, items });
+};
+api['GET /api/stock/items/:id'] = async (req, res, user, url, params) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const i = await readItem(db, params.id);
+  if (!i) return send(res, 404, { error: 'not found' });
+  const fig = await stockFigures([i.id]);
+  const moves = await db.prepare(`SELECT m.*, u.name by_name, d.customer_name, d.delivery_date
+    FROM stock_moves m LEFT JOIN users u ON u.id=m.created_by LEFT JOIN dresses d ON d.id=m.dress_id
+    WHERE m.item_id=? ORDER BY m.id DESC`).all(i.id);
+  const today = studioNow().date;
+  const out = itemShape(i, fig[i.id]);
+  out.moves = moves.map((m) => ({
+    id: m.id, kind: m.kind, qty: q3(m.qty), value: cents(m.value), unit_cost: m.unit_cost, qty_after: m.qty_after, value_after: m.value_after,
+    dress_id: m.dress_id, dress_label: m.dress_id ? dressTag(user, { id: m.dress_id, customer_name: m.customer_name, delivery_date: m.delivery_date }, { due: false }) : (m.kind === 'use' ? 'A removed dress' : null),
+    purchase_line_id: m.purchase_line_id, reason: m.reason, note: m.note, date: m.date, day: m.day, by_name: m.by_name || 'Removed person',
+    undone: !!m.undone_by_move, undo_of: m.undo_of, can_undo: !undoProblem(user, m, moves, i, today),
+  }));
+  send(res, 200, stockView(user, out));
+};
+api['POST /api/stock/items'] = async (req, res, user) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const c = stockItemFields(b, null);
+  if (c.error) return send(res, 400, { error: c.error });
+  let opening = null;
+  if (b.opening) {
+    const qq = stockQty(b.opening.qty, c.fields.unit);
+    if (qq.error) return send(res, 400, { error: qq.error });
+    const p = stockPrice(b.opening.unit_cost);
+    if (p == null) return send(res, 400, { error: 'The opening cost per unit is a number, zero or more' });
+    const d = stockDate(b.opening.date);
+    if (d.error) return send(res, 400, { error: d.error });
+    opening = { q: qq.q, p, date: d.date, note: stockNote(b.opening.note) };
+  }
+  const photo = b.photo ? await maybeImage(b.photo) : null;
+  const f = c.fields;
+  return stockSend(res, async () => {
+    const out = await stockTx(async (tx) => {
+      const r = await tx.prepare('INSERT INTO stock_items (name,variant,category,unit,warn_level,photo,note,created_by) VALUES (?,?,?,?,?,?,?,?)')
+        .run(f.name, f.variant ?? null, f.category, f.unit, f.warn_level ?? null, photo, f.note ?? null, user.id);
+      const id = r.lastInsertRowid;
+      if (opening) {
+        const item = await readItem(tx, id);
+        await stockMove(tx, item, { kind: 'opening', qty: opening.q, value: cents(opening.q * opening.p), unit_cost: opening.p, date: opening.date, note: opening.note }, user);
+      }
+      return { id };
+    });
+    send(res, 200, out);
+  });
+};
+api['PUT /api/stock/items/:id'] = async (req, res, user, url, params) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const cur = await readItem(db, params.id);
+  if (!cur) return send(res, 404, { error: 'not found' });
+  const b = await readBody(req);
+  const c = stockItemFields(b, cur);
+  if (c.error) return send(res, 400, { error: c.error });
+  const f = c.fields;
+  if (f.unit && f.unit !== cur.unit) {
+    const any = await db.prepare('SELECT COUNT(*) c FROM stock_moves WHERE item_id=?').get(cur.id);
+    if (any.c) return send(res, 400, { error: 'The unit is fixed once the item has a history' });
+  }
+  if (b.active !== undefined) {
+    f.active = b.active ? 1 : 0;
+    if (!f.active && Math.abs(Number(cur.qty)) > STOCK_EPS) return send(res, 409, { error: 'Fix the count to 0 first' });
+  }
+  if (b.photo !== undefined) f.photo = b.photo ? ((String(b.photo).startsWith('data:')) ? await maybeImage(b.photo) : cur.photo) : null;
+  const keys = Object.keys(f);
+  if (!keys.length) return send(res, 200, { ok: true });
+  // inside the stock lock, on a fresh read: an item is archived only while it
+  // really holds nothing (a purchase or an undo at the same moment waits)
+  return stockSend(res, async () => {
+    await stockTx(async (tx) => {
+      if (f.active === 0) {
+        const it = await readItem(tx, cur.id);
+        if (!it || Math.abs(Number(it.qty)) > STOCK_EPS) throw new StockErr(409, { error: 'Fix the count to 0 first' });
+      }
+      await tx.prepare(`UPDATE stock_items SET ${keys.map((k) => k + '=?').join(',')}, updated_at=datetime('now') WHERE id=?`).run(...keys.map((k) => f[k]), cur.id);
+    });
+    send(res, 200, { ok: true });
+  });
+};
+api['DELETE /api/stock/items/:id'] = async (req, res, user, url, params) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const cur = await readItem(db, params.id);
+  if (!cur) return send(res, 404, { error: 'not found' });
+  const n = (await db.prepare('SELECT COUNT(*) c FROM stock_moves WHERE item_id=?').get(cur.id)).c
+    + (await db.prepare('SELECT COUNT(*) c FROM purchase_lines WHERE stock_item_id=?').get(cur.id)).c;
+  if (n) return send(res, 409, { error: 'It has history — archive it instead' });
+  await db.prepare('DELETE FROM stock_items WHERE id=?').run(cur.id);
   send(res, 200, { ok: true });
 };
+// The one opening count of a new item: what was already on the shelf when the
+// app started keeping stock, at a cost per unit the studio enters. No money
+// moves (it was paid for before).
+api['POST /api/stock/items/:id/opening'] = async (req, res, user, url, params) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const cur = await readItem(db, params.id);
+  if (!cur) return send(res, 404, { error: 'not found' });
+  if (!cur.active) return send(res, 400, { error: 'This item is archived' });
+  const qq = stockQty(b.qty, cur.unit);
+  if (qq.error) return send(res, 400, { error: qq.error });
+  const p = stockPrice(b.unit_cost);
+  if (p == null) return send(res, 400, { error: 'The cost per unit is a number, zero or more' });
+  const d = stockDate(b.date);
+  if (d.error) return send(res, 400, { error: d.error });
+  return stockSend(res, async () => {
+    const out = await stockTx(async (tx) => {
+      const live = await tx.prepare(`SELECT COUNT(*) c FROM stock_moves WHERE item_id=? AND ${LIVE}`).get(cur.id);
+      if (live.c) throw new StockErr(409, { error: 'Opening count is only for a new item — use Fix count' });
+      const item = await readItem(tx, cur.id);
+      const m = await stockMove(tx, item, { kind: 'opening', qty: qq.q, value: cents(qq.q * p), unit_cost: p, date: d.date, note: stockNote(b.note) }, user);
+      return { move_id: m.move_id, qty: m.qty_after, value: m.value_after };
+    });
+    send(res, 200, stockView(user, out));
+  });
+};
+// "The app says X, I counted Y." The difference is an adjust move: out at the
+// average (a studio cost), or in (found extra) at the average — or, on an
+// empty shelf, at the last price the item had.
+api['POST /api/stock/items/:id/count'] = async (req, res, user, url, params) => {
+  if (!managesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const cur = await readItem(db, params.id);
+  if (!cur) return send(res, 404, { error: 'not found' });
+  if (!cur.active) return send(res, 400, { error: 'This item is archived' });
+  const cq = stockQty(b.counted, cur.unit, { zero: true });
+  if (cq.error) return send(res, 400, { error: cq.error });
+  if (!Number.isFinite(numIn(b.expected_qty))) return send(res, 400, { error: 'Say what the app showed (expected_qty)' });
+  if (!STOCK_REASONS.includes(b.reason)) return send(res, 400, { error: 'Pick a reason' });
+  const d = stockDate(b.date);
+  if (d.error) return send(res, 400, { error: d.error });
+  return stockSend(res, async () => {
+    const out = await stockTx(async (tx) => {
+      const item = await readItem(tx, cur.id);
+      if (Math.abs(q3(item.qty) - q3(b.expected_qty)) > STOCK_EPS) throw new StockErr(409, { error: `Someone changed it while you counted: the app now says ${q3(item.qty)} ${unitWord(item.unit, item.qty)}`, qty: q3(item.qty) });
+      const diff = q3(cq.q - item.qty);
+      if (Math.abs(diff) < STOCK_EPS) throw new StockErr(400, { error: 'Nothing to fix — the count matches' });
+      if (diff > 0 && !['found_extra', 'counted_wrong'].includes(b.reason)) throw new StockErr(400, { error: 'More than the app says: "Found extra" or "Counted wrong before"' });
+      if (diff < 0 && b.reason === 'found_extra') throw new StockErr(400, { error: 'Less than the app says: pick why it is gone' });
+      let value, unit_cost;
+      if (diff < 0) { const o = stockOut(item, -diff); value = -o.cost; unit_cost = o.unit_cost; }
+      else {
+        if (item.qty > STOCK_EPS) unit_cost = r4(item.value / item.qty);
+        else {
+          const last = await tx.prepare('SELECT unit_cost FROM stock_moves WHERE item_id=? AND unit_cost IS NOT NULL ORDER BY id DESC LIMIT 1').get(item.id);
+          unit_cost = last ? Number(last.unit_cost) || 0 : 0;
+        }
+        value = item.qty > STOCK_EPS ? cents((diff * item.value) / item.qty) : cents(diff * unit_cost);
+      }
+      const m = await stockMove(tx, item, { kind: 'adjust', qty: diff, value, unit_cost, reason: b.reason, note: stockNote(b.note), date: d.date }, user);
+      return { move_id: m.move_id, qty_after: m.qty_after, value: m.value, unit_cost };
+    });
+    send(res, 200, stockView(user, out));
+  });
+};
+// Take stock onto a dress. Anyone who works here and sees the dress book. A
+// DELIVERED dress is allowed too (late alterations: the dress comes back and
+// is let out, so the material goes on her cost after delivery); a removed
+// dress is gone (404) and a written-off one is closed. The dress's cost is
+// qty × the average at this moment, stored on the move.
+api['POST /api/dresses/:id/stock-uses'] = async (req, res, user, url, params) => {
+  if (!isEmployee(user) || !seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const dress = await db.prepare('SELECT id, status, written_off FROM dresses WHERE id=?').get(params.id);
+  if (!dress) return send(res, 404, { error: 'not found' });
+  if (dress.written_off) return send(res, 400, { error: 'This dress was written off — stock cannot go on it' });
+  const sid = stockId(b.stock_item_id);
+  const cur = sid ? await readItem(db, sid) : null;
+  if (!cur) return send(res, 400, { error: 'Pick a material' });
+  if (!cur.active) return send(res, 400, { error: 'This material is archived' });
+  const qq = stockQty(b.qty, cur.unit);
+  if (qq.error) return send(res, 400, { error: qq.error });
+  const d = stockDate(b.date, { maxBack: managesStock(user) ? null : 7 });
+  if (d.error) return send(res, 400, { error: d.error });
+  return stockSend(res, async () => {
+    const out = await stockTx(async (tx) => {
+      const item = await readItem(tx, cur.id);
+      if (qq.q > q3(item.qty) + STOCK_EPS) throw new StockErr(409, { error: `Only ${q3(item.qty)} ${unitWord(item.unit, item.qty)} left`, left: q3(item.qty), unit: item.unit });
+      const o = stockOut(item, qq.q);
+      const m = await stockMove(tx, item, { kind: 'use', qty: -qq.q, value: -o.cost, unit_cost: o.unit_cost, dress_id: dress.id, date: d.date, note: stockNote(b.note) }, user);
+      return { move_id: m.move_id, qty_after: m.qty_after, unit: item.unit, cost: o.cost, unit_cost: o.unit_cost };
+    });
+    send(res, 200, stockView(user, out));
+  });
+};
+api['GET /api/dresses/:id/stock-uses'] = async (req, res, user, url, params) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const rows = await db.prepare(`SELECT m.*, i.name, i.variant, i.unit, i.active item_active, i.qty item_qty, u.name by_name FROM stock_moves m
+    JOIN stock_items i ON i.id=m.item_id LEFT JOIN users u ON u.id=m.created_by
+    WHERE m.dress_id=? AND m.kind='use' ORDER BY m.date DESC, m.id DESC`).all(params.id);
+  const today = studioNow().date;
+  send(res, 200, stockView(user, rows.map((m) => ({
+    move_id: m.id, item_id: m.item_id, name: m.name, variant: m.variant, unit: m.unit, qty: q3(-m.qty), date: m.date, day: m.day,
+    by_name: m.by_name || 'Removed person', cost: cents(-m.value), unit_cost: m.unit_cost, note: m.note,
+    undone: !!m.undone_by_move, can_undo: !undoProblem(user, m, [], { active: m.item_active, qty: m.item_qty }, today),
+  }))));
+};
+api['POST /api/stock/moves/:id/undo'] = async (req, res, user, url, params) => {
+  if (!seesStock(user)) return send(res, 403, { error: 'forbidden' });
+  const b = await readBody(req);
+  const m = await db.prepare('SELECT * FROM stock_moves WHERE id=?').get(params.id);
+  if (!m) return send(res, 404, { error: 'not found' });
+  // the rights part first, outside the lock, so a refusal is quick and clear
+  const p = undoProblem(user, m, [], null);
+  if (p) return send(res, p.code, { error: p.error });
+  return stockSend(res, async () => {
+    const out = await stockTx((tx) => reverseMove(tx, m.id, user, stockNote(b.note)));
+    send(res, 200, stockView(user, out));
+  });
+};
+// Stock written off = a studio cost (finance). Live count fixes (sign
+// flipped: positive = a cost, found extra negative) and live uses on dresses
+// that were later deleted.
+api['GET /api/stock/writeoffs'] = async (req, res, user, url) => {
+  if (!need(user, res, 'finance', 'view')) return;
+  const month = url.searchParams.get('month');
+  if (month && !/^\d{4}-\d{2}$/.test(month)) return send(res, 400, { error: 'month is YYYY-MM' });
+  const rows = await db.prepare(`SELECT m.id move_id, i.name item, i.variant, i.unit, -m.qty qty, -m.value value, m.reason, m.note, m.date,
+      u.name by_name, CASE WHEN m.kind='adjust' THEN 'adjust' ELSE 'removed_dress' END kind
+    FROM stock_moves m JOIN stock_items i ON i.id=m.item_id LEFT JOIN users u ON u.id=m.created_by
+    WHERE m.undone_by_move IS NULL AND (m.kind='adjust' OR (m.kind='use' AND m.dress_id IS NULL))
+      ${month ? 'AND substr(m.date,1,7)=?' : ''}
+    ORDER BY m.date DESC, m.id DESC`).all(...(month ? [month] : []));
+  for (const r of rows) { r.qty = q3(r.qty); r.value = cents(r.value); }
+  send(res, 200, { rows, total: cents(rows.reduce((s, r) => s + r.value, 0)) });
+};
+// The stock part of the books (GET /api/books): what went on the shelf, off
+// it and what is still there, from the live moves.
+async function stockBooks() {
+  const r = await db.prepare(`SELECT
+      COALESCE(SUM(CASE WHEN kind='opening' THEN value END),0) opening,
+      COALESCE(SUM(CASE WHEN kind='in' THEN value END),0) bought,
+      COALESCE(-SUM(CASE WHEN kind='use' THEN value END),0) used,
+      COALESCE(-SUM(CASE WHEN kind='use' AND dress_id IS NOT NULL THEN value END),0) used_on_dresses,
+      COALESCE(-SUM(CASE WHEN kind='use' AND dress_id IS NULL THEN value END),0) used_on_removed,
+      COALESCE(-SUM(CASE WHEN kind='adjust' THEN value END),0) written_off
+    FROM stock_moves WHERE ${LIVE}`).get();
+  const onHand = (await db.prepare('SELECT COALESCE(SUM(value),0) v FROM stock_items').get()).v;
+  const out = {};
+  for (const k of Object.keys(r)) out[k] = cents(r[k]);
+  out.on_hand = cents(onHand);
+  return out;
+}
+// ---- purchase lines that go "To stock" ----
+// A line as sent: the old shape {dress_id?, item?, amount} or
+// {to:'stock', stock_item_id, qty, unit_price, item?}. Checked before anything
+// is written; the stock item itself is read again inside the transaction.
+async function purchaseLineAsked(li) {
+  if (!li || li.to !== 'stock') return { dress: true, dress_id: li && li.dress_id ? li.dress_id : null, item: (li && li.item) || null, amount: cents(li && li.amount) };
+  const sid = stockId(li.stock_item_id);
+  const it = sid ? await readItem(db, sid) : null;
+  if (!it) return { error: 'Pick the stock material for every "To stock" line' };
+  if (!it.active) return { error: `${it.name} is archived — it cannot be bought into stock` };
+  const qq = stockQty(li.qty, it.unit);
+  if (qq.error) return { error: `${it.name}: ${qq.error}` };
+  // What was PAID is the truth when it is sent (`amount`): 7 m for 1,000 is
+  // 1,000.00, and the price per unit is 1,000 / 7 kept unrounded on the line
+  // and the 'in' move. Only a price sent alone makes the amount qty × price.
+  // The amount is what vendor spend, the payer's float and the books read.
+  let p, amount;
+  if (li.amount !== undefined && li.amount !== null && li.amount !== '') {
+    const a = numIn(li.amount);
+    if (!Number.isFinite(a) || a < 0 || a > STOCK_MAX_AMOUNT) return { error: `${it.name}: what was paid is a number, zero or more` };
+    amount = cents(a);
+    p = amount / qq.q;
+  } else {
+    p = stockPrice(li.unit_price);
+    if (p == null) return { error: `${it.name}: the price per ${it.unit} is a number, zero or more` };
+    amount = cents(qq.q * p);
+    if (!Number.isFinite(amount) || amount > STOCK_MAX_AMOUNT) return { error: `${it.name}: that comes to too much — check the quantity and price` };
+  }
+  const label = typeof li.item === 'string' && li.item.trim() ? li.item.trim().slice(0, 200) : null;
+  return { stock: true, stock_item_id: it.id, qty: qq.q, unit_price: p, amount, item: label || (it.variant ? `${it.name} · ${it.variant}` : it.name) };
+}
+// Write one stock line and its 'in' move (inside the caller's transaction).
+async function writeStockLine(tx, invoiceId, l, date, user, lineId = null) {
+  const item = await readItem(tx, l.stock_item_id);
+  if (!item || !item.active) throw new StockErr(400, { error: 'That stock material is gone or archived' });
+  let id = lineId;
+  if (id) await tx.prepare('UPDATE purchase_lines SET dress_id=NULL, item=?, amount=?, stock_item_id=?, qty=?, unit_price=? WHERE id=?').run(l.item, l.amount, l.stock_item_id, l.qty, l.unit_price, id);
+  else id = (await tx.prepare('INSERT INTO purchase_lines (invoice_id,dress_id,item,amount,stock_item_id,qty,unit_price) VALUES (?,?,?,?,?,?,?)').run(invoiceId, null, l.item, l.amount, l.stock_item_id, l.qty, l.unit_price)).lastInsertRowid;
+  const m = await stockMove(tx, item, { kind: 'in', qty: l.qty, value: l.amount, unit_cost: l.unit_price, purchase_line_id: id, date }, user);
+  await tx.prepare('UPDATE purchase_lines SET stock_move_id=? WHERE id=?').run(m.move_id, id);
+  return id;
+}
+// Take a stock line's 'in' back off the shelf (editing or deleting the line).
+// Refused when some of it may already have been used (section above).
+async function unstockLine(tx, line, user) {
+  if (!line.stock_move_id) return;
+  const m = await tx.prepare('SELECT * FROM stock_moves WHERE id=?').get(line.stock_move_id);
+  if (!m || m.undone_by_move) return;
+  try { await reverseMove(tx, m.id, user, 'purchase line changed', { force: true }); }
+  catch (e) {
+    if (e instanceof StockErr && e.code === 409) throw new StockErr(409, { error: 'Some of this stock has been used since — fix the count instead of changing the purchase' });
+    throw e;
+  }
+}
+const invoiceDay = (d) => (isDay(d) ? String(d) : studioNow().date);
 
 // ================= SALARY DISBURSEMENTS (admin sends, staff confirms) =================
 api['GET /api/salary-payments'] = async (req, res, user, url) => {
@@ -3263,6 +3985,33 @@ api['GET /api/books'] = async (req, res, user) => {
   add(await db.prepare(`SELECT COALESCE(i.invoice_date,i.created_at) d,
     (SELECT COALESCE(SUM(amount),0) FROM purchase_lines WHERE invoice_id=i.id) v FROM purchase_invoices i`).all(), 'materials');
   add(await db.prepare('SELECT amount v, COALESCE(date,created_at) d FROM expenses').all(), 'studio');
+  // the part of each month's materials that went on the shelf (information
+  // only: it is already inside `materials`, the cash that went out)
+  const stockIn = {};
+  for (const r of await db.prepare(`SELECT COALESCE(i.invoice_date,i.created_at) d, l.amount v FROM purchase_lines l
+    JOIN purchase_invoices i ON i.id=l.invoice_id WHERE l.stock_item_id IS NOT NULL`).all()) {
+    const k = m(r.d); if (/^\d{4}-\d{2}$/.test(k)) stockIn[k] = (stockIn[k] || 0) + (Number(r.v) || 0);
+  }
+
+  // Stock, month by month, on the day of each live move (information beside
+  // the cash: no money moves when stock is used or written off):
+  //   stock_used       what was taken onto dresses that month, at the average
+  //                    cost stored on each use — what a dress really cost in
+  //                    materials, opening-count stock included;
+  //   stock_written_off what count fixes took away (found extra comes off it)
+  //                    plus uses on dresses since deleted — a studio cost.
+  // The Finance card works out the dress materials from these: cash for
+  // materials − what went on the shelf + what came off it onto dresses.
+  const stockUsed = {}, stockOff = {};
+  for (const r of await db.prepare(`SELECT date d, kind, dress_id, value v FROM stock_moves
+    WHERE ${LIVE} AND (kind='adjust' OR kind='use')`).all()) {
+    const k = m(r.d); if (!/^\d{4}-\d{2}$/.test(k)) continue;
+    at(k);
+    const v = -(Number(r.v) || 0);
+    if (r.kind === 'use' && r.dress_id) stockUsed[k] = (stockUsed[k] || 0) + v;
+    else stockOff[k] = (stockOff[k] || 0) + v;
+  }
+  for (const k of Object.keys(stockIn)) at(k);
 
   const shape = (b) => {
     const income = b.dresses + b.courses;
@@ -3271,7 +4020,10 @@ api['GET /api/books'] = async (req, res, user) => {
   };
   const months = Object.keys(bucket).sort().reverse();
   const by = {};
-  for (const k of months) by[k] = shape(bucket[k]);
+  for (const k of months) by[k] = { ...shape(bucket[k]), stock_in: cents(stockIn[k] || 0), stock_used: cents(stockUsed[k] || 0), stock_written_off: cents(stockOff[k] || 0) };
+  const stockInAll = months.reduce((a, k) => a + (stockIn[k] || 0), 0);
+  const stockUsedAll = months.reduce((a, k) => a + (stockUsed[k] || 0), 0);
+  const stockOffAll = months.reduce((a, k) => a + (stockOff[k] || 0), 0);
   const sum = months.reduce((a, k) => {
     for (const f of ['dresses', 'courses', 'materials', 'studio']) a[f] += bucket[k][f];
     return a;
@@ -3290,14 +4042,24 @@ api['GET /api/books'] = async (req, res, user) => {
   const courseFees = courseRows.reduce((a, r) => a + r.fee, 0);
   const dueCourses = courseRows.reduce((a, r) => a + Math.max(0, r.fee - r.paid), 0);
   const worthIncome = dressValue + courseFees;
-  const worthCost = sum.materials + sum.studio;
+  // What everything is worth counts material when it is USED, not when it is
+  // bought into stock: the cash for a stock buy (inside sum.materials) comes
+  // out, and what was taken onto dresses goes in. Stock written off and stock
+  // used on dresses since deleted are studio costs. What is still on the shelf
+  // is in neither — it is worth.stock.on_hand. With no stock at all every
+  // figure is exactly what it was before.
+  const st = await stockBooks();
+  const worthMaterials = sum.materials - stockInAll + st.used_on_dresses;
+  const worthStudio = sum.studio + st.written_off + st.used_on_removed;
+  const worthCost = worthMaterials + worthStudio;
 
   send(res, 200, {
-    months, by, all: shape(sum),
+    months, by, all: { ...shape(sum), stock_in: cents(stockInAll), stock_used: cents(stockUsedAll), stock_written_off: cents(stockOffAll) },
     worth: {
       dresses: dressValue, courses: courseFees, dueDresses, dueCourses,
-      income: worthIncome, materials: sum.materials, studio: sum.studio, cost: worthCost,
+      income: worthIncome, materials: worthMaterials, studio: worthStudio, cost: worthCost,
       net: worthIncome - worthCost, margin: worthIncome ? (worthIncome - worthCost) / worthIncome : 0,
+      stock: { opening: st.opening, bought: st.bought, used: st.used, used_on_dresses: st.used_on_dresses, used_on_removed: st.used_on_removed, written_off: st.written_off, on_hand: st.on_hand },
     },
   });
 };
@@ -3344,7 +4106,7 @@ api['GET /api/vendors/:id/report'] = async (req, res, user, url, params) => {
   const purchases = await db.prepare(`SELECT pi.* FROM purchase_invoices pi WHERE ${VENDOR_MATCH}
     ORDER BY COALESCE(pi.invoice_date,pi.created_at) DESC, pi.id DESC`).all(vendor.id, vendor.name || '\u0000');
   for (const inv of purchases) {
-    inv.lines = dressLabels(user, await db.prepare('SELECT l.*, (SELECT customer_name FROM dresses WHERE id=l.dress_id) dress_name FROM purchase_lines l WHERE l.invoice_id=?').all(inv.id));
+    inv.lines = dressLabels(user, await db.prepare(`SELECT l.*, (SELECT customer_name FROM dresses WHERE id=l.dress_id) dress_name, si.name stock_item_name, si.variant stock_item_variant, si.unit FROM purchase_lines l LEFT JOIN stock_items si ON si.id=l.stock_item_id WHERE l.invoice_id=?`).all(inv.id));
     inv.total = inv.lines.reduce((a, x) => a + (x.amount || 0), 0);
   }
   // the studio's own costs with this supplier are finance's (see GET /api/vendors)

@@ -140,6 +140,10 @@ function confirm(question) {
       } else {
         await tx.prepare(`UPDATE purchase_lines SET dress_id = NULL WHERE dress_id IN (${marks})`).run(...ids);
       }
+      // Stock used on them was cut and does not come back: the moves stay (the
+      // shelf's history must add up) and become a studio cost, "used on a
+      // removed dress" (server.js, section STOCK).
+      await tx.prepare(`UPDATE stock_moves SET dress_id = NULL WHERE dress_id IN (${marks})`).run(...ids);
       await tx.prepare(`DELETE FROM dresses WHERE id IN (${marks})`).run(...ids);
     });
   } catch (e) {

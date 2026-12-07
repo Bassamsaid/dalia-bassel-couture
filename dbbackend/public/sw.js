@@ -1,8 +1,8 @@
 // Dalia Bassel Couture — service worker: network-first shell, cache-first images
 // The version here and APP_VERSION in app.js move together.
-const CACHE = 'dalia-v225';
+const CACHE = 'dalia-v227';
 const IMG_CACHE = 'dalia-img'; // uploaded files have immutable names -> safe to cache forever
-const ASSETS = ['/', '/index.html', '/styles.css', '/app.js', '/admin.js', '/portal.js', '/manifest.json', '/icon.svg'];
+const ASSETS = ['/', '/index.html', '/styles.css', '/app.js', '/admin.js', '/stock.js', '/stock.css', '/portal.js', '/manifest.json', '/icon.svg'];
 // Videos are streamed in pieces (Range requests); a cached whole file answering
 // those stops iPhones playing them inline, so they always come from the server.
 const VIDEO = /\.(mp4|mov|m4v|webm)$/i;

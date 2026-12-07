@@ -142,6 +142,25 @@ const ROUTES = {
   'DELETE /api/purchase-lines/:id': { app: 'purchases', level: 'edit' }, // a line entered twice (manager can today)
   'PUT /api/purchase-lines/:id/split': { app: 'purchases', level: 'edit' }, // one material line shared over several dresses; the invoice total never changes
   'DELETE /api/purchases/:id': { app: 'purchases', level: 'edit' }, // a manager removes an invoice today; kept
+  // Stock (server.js, section STOCK). Seeing and using stock is the workroom's
+  // (dresses View: admin, manager, staff); money on it (avg cost, values) only
+  // with purchases View or the money flag (handler). Running the shelf —
+  // items, opening counts, count fixes — is admin's and managers': purchases
+  // Edit, or dresses Edit (managers; staff have View), so a studio that hides
+  // Purchases from managers still lets them run the shelf. Buying into stock
+  // stays a purchase (purchases Edit).
+  'GET /api/stock': { any: [{ app: 'dresses', level: 'view' }, { app: 'purchases', level: 'view' }] }, // the shelf; values only with stock money (handler)
+  'GET /api/stock/low': { any: [{ app: 'dresses', level: 'view' }, { app: 'purchases', level: 'view' }] }, // running-low list for Today and the Purchases badge
+  'GET /api/stock/items/:id': { any: [{ app: 'dresses', level: 'view' }, { app: 'purchases', level: 'view' }] }, // one item and its history; dresses by number without the clients flag
+  'POST /api/stock/items': { any: [{ app: 'purchases', level: 'edit' }, { app: 'dresses', level: 'edit' }] }, // a new material on the shelf (admin + manager)
+  'PUT /api/stock/items/:id': { any: [{ app: 'purchases', level: 'edit' }, { app: 'dresses', level: 'edit' }] }, // name, photo, warn level, archive
+  'DELETE /api/stock/items/:id': { any: [{ app: 'purchases', level: 'edit' }, { app: 'dresses', level: 'edit' }] }, // only an item with no history at all (handler)
+  'POST /api/stock/items/:id/opening': { any: [{ app: 'purchases', level: 'edit' }, { app: 'dresses', level: 'edit' }] }, // the one opening count of a new item
+  'POST /api/stock/items/:id/count': { any: [{ app: 'purchases', level: 'edit' }, { app: 'dresses', level: 'edit' }] }, // fix the count (write-off or found extra)
+  'POST /api/dresses/:id/stock-uses': { app: 'dresses', level: 'view' }, // take stock onto an open dress; employees only (handler)
+  'GET /api/dresses/:id/stock-uses': { app: 'dresses', level: 'view' }, // what was taken from stock for a dress; costs only with stock money
+  'POST /api/stock/moves/:id/undo': { any: [{ app: 'dresses', level: 'view' }, { app: 'purchases', level: 'view' }] }, // a use: admin/managers any time, else her own the same studio day; counts: admin/managers (handler)
+  'GET /api/stock/writeoffs': { app: 'finance', level: 'view' }, // stock written off = a studio cost (finance)
   'GET /api/salary-payments': { any: [{ app: 'payroll', level: 'view' }, { app: 'me', level: 'own' }] }, // payroll reads all; an employee her own (handler)
   'POST /api/salary-payments': { app: 'payroll', level: 'edit' }, // sends a salary (and writes its cost)
   'PUT /api/salary-payments/:id/confirm': { app: 'me', level: 'own' }, // she confirms her own; payroll Approve may confirm for her (handler)
