@@ -3336,8 +3336,11 @@ const r4 = (x) => Math.round((Number(x) || 0) * 10000) / 10000;
 const isEmployee = (u) => !!u && EMPLOYEE_ROLES.includes(u.role);
 // Who sees the shelf (quantities, names, who and when): the workroom.
 const seesStock = (u) => can(u, 'dresses', 'view') || can(u, 'purchases', 'view');
-// Who sees what it is worth: buyers, or whoever has the money flag.
-const seesStockMoney = (u) => can(u, 'purchases', 'view') || seesMoney(u);
+// Who sees what it is worth: buyers, whoever has the money flag, and admin and
+// managers who see the shelf (user decision 2026-12-07: managers see stock
+// values even when Purchases or the money flag is off for them). Staff never do.
+const seesStockMoney = (u) => can(u, 'purchases', 'view') || seesMoney(u)
+  || (!!u && ['admin', 'manager'].includes(u.role) && seesStock(u));
 // Who runs the shelf: items, opening counts, count fixes, any undo — admin
 // and managers (decision): a buyer (purchases Edit), or someone who runs the
 // dresses (dresses Edit: managers have it, staff do not). Kept apart from

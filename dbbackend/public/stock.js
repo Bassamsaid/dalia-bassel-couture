@@ -58,7 +58,9 @@
 
   // ---- who may do what (the server checks the same; this only hides buttons) ----
   const seesStock = () => canApp('dresses', 'view') || canApp('purchases', 'view');
-  const stockMoney = () => canApp('purchases', 'view') || seesMoneyUI();
+  // stock values: buyers, the money flag, and admin/managers (server's seesStockMoney)
+  const stockMoney = () => canApp('purchases', 'view') || seesMoneyUI()
+    || (!!state.user && ['admin', 'manager'].includes(state.user.role) && seesStock());
   // admin and managers run the shelf (purchases Edit, or dresses Edit — the
   // server's managesStock); buying into stock stays on purchases Edit (canBuy)
   const managesStock = () => canApp('purchases', 'edit') || (isEmployee() && canApp('dresses', 'edit'));
