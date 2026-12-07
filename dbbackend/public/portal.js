@@ -99,7 +99,7 @@ PAGES.home = async (c) => {
    the same lists their own screens use, never more than three requests in all.
    Never throws: anything going wrong just leaves the card out. */
 /* The card's look lives in styles.css (.home-top, .ht-*): a slim plain card,
-   a dot that says in or out, and one plum button — not the big check-in ring
+   a dot that says in or out, and one fuchsia button — not the big check-in ring
    squashed back down to a pill. */
 function _homeCheckCard(att, label, slim) {
   window._myAtt = att;          // what doAttCheck and fixMyDay read
