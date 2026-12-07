@@ -295,7 +295,9 @@ window.homeToday = async () => {
   //    something in it is unread (only the inbox view says who wrote last)
   const threads = chats && chats.studio && Array.isArray(chats.threads) ? chats.threads : [];
   const waiting = threads.filter((t) => t.status !== 'closed' && ((t.unread || 0) > 0 || (t.last_body != null && !Number(t.last_from_studio))));
-  if (waiting.length) {
+  // Nothing on this screen may point at a door the team no longer has: with
+  // Messages off, a line saying chats are waiting leads nowhere.
+  if (waiting.length && appVisible('messages')) {
     const unread = waiting.reduce((a, t) => a + (Number(t.unread) || 0), 0);
     rows.push(listRow({ avatar: _todayIc('message-circle'), title: `${_plural(waiting.length, 'chat')} waiting for a reply`,
       sub: unread ? `${_plural(unread, 'new message')}` : 'The client wrote last', onclick: "go('chats')" }));

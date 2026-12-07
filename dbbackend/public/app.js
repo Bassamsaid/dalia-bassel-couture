@@ -808,7 +808,7 @@ async function boot() {
     navigator.serviceWorker.register('/sw.js').then((reg) => { try { reg.update(); } catch (e) {} }).catch(() => {});
   }
 }
-const APP_VERSION = 'v228';
+const APP_VERSION = 'v229';
 // manual escape hatch: clear caches + unregister SW + hard reload
 window.forceUpdate = async () => {
   try { if ('caches' in window) { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } } catch (e) {}
@@ -1175,8 +1175,14 @@ function appLabel(key) {
 /* the name of the line icon an app goes by (see ICONS) */
 function appIcon(key) { return (GROUPS[key] || APP_TILES[key] || {}).icon || 'grid-2x2'; }
 /* can this person open this icon? */
+/* Messages is the client's door to the studio, and the studio does not answer
+   through it any more: the team's screens no longer carry it, in the grid or
+   along the bottom. A client, a student or a visitor still has hers — she can
+   write in, and nobody on the team is shown it. One line puts it back. */
+const TEAM_HAS_MESSAGES = false;
+
 function appVisible(key) {
-  if (key === 'messages') return pageAllowed('chats') || pageAllowed('help');
+  if (key === 'messages') return (TEAM_HAS_MESSAGES || !isTeam()) && (pageAllowed('chats') || pageAllowed('help'));
   // Stock is a tab of Purchases for whoever has Purchases; the icon of its own
   // is for the team without it (staff), never for a client or a student
   if (key === 'stock') return isTeam() && !canApp('purchases', 'view') && pageAllowed('stock');
