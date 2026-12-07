@@ -846,12 +846,70 @@ PAGES.dresses_overview = async (c) => {
   runCounters(c);
 };
 
+/* ============ ACADEMY — which of the two courses ============
+   The studio runs two academies in one: a round that meets online and a round
+   that meets in the studio, each with its own students, its own money and its
+   own rounds. The Academy opens by asking which, and every screen inside it
+   answers for that one until he says otherwise.
+   The choice is this phone's, not the studio's: it is where he is looking, not
+   a setting anybody else is bound by. */
+const ACAD_KEY = 'acadKind';
+const ACAD_KINDS = [['online', 'Online course', 'globe'], ['onsite', 'In person', 'home'], ['all', 'Both', 'layers']];
+function acadKind() {
+  try { const v = localStorage.getItem(ACAD_KEY); return ACAD_KINDS.some(([k]) => k === v) ? v : null; }
+  catch (e) { return null; }   // a private window still gets an Academy
+}
+window.setAcadKind = (k) => {
+  try { localStorage.setItem(ACAD_KEY, k); } catch (e) { /* remembered for this screen only */ }
+  go(state.page || 'academy_overview');
+};
+/* a round is online when it says so; everything else meets in the studio */
+const roundIsOnline = (r) => String(r && r.kind) === 'online';
+/* the rounds this choice covers — null when it covers all of them */
+function acadRounds(rounds) {
+  const k = acadKind();
+  if (!k || k === 'all') return null;
+  return new Set((rounds || []).filter((r) => (roundIsOnline(r) ? 'online' : 'onsite') === k).map((r) => Number(r.id)));
+}
+/* keep the rows whose round is in the chosen course. A row with no round at all
+   belongs to neither, so it is only kept when both are being looked at. */
+function acadKeep(rounds, rows, idOf) {
+  const ids = acadRounds(rounds);
+  if (!ids) return rows || [];
+  return (rows || []).filter((x) => ids.has(Number(idOf(x))));
+}
+const acadLabel = () => (ACAD_KINDS.find(([k]) => k === acadKind()) || [, 'Both'])[1];
+/* the strip along the top of every Academy screen, so the course being looked
+   at is never a guess and is always one tap from the other */
+function acadChips() {
+  const cur = acadKind() || 'all';
+  return `<div class="filters">${ACAD_KINDS.map(([k, label, icon]) =>
+    `<span class="chip ${cur === k ? 'active' : ''}" onclick="setAcadKind('${k}')">${ic(icon, 15, 'ic-lead')}${esc(label)}</span>`).join('')}</div>`;
+}
+/* What the Academy opens on until one of them is picked. */
+function acadChooser(rounds) {
+  const n = (k) => (rounds || []).filter((r) => (roundIsOnline(r) ? 'online' : 'onsite') === k).length;
+  const card = (k, label, icon, note) => `<button type="button" class="acad-pick" onclick="setAcadKind('${k}')">
+      <span class="acad-pick-ic">${ic(icon, 26)}</span>
+      <span class="acad-pick-t">${esc(label)}</span>
+      <span class="acad-pick-s">${esc(note)}</span>
+    </button>`;
+  return pageHead('Academy', 'graduation-cap') +
+    `<p class="hint" style="margin:0 2px 12px">Which course are you looking at?</p>
+    <div class="acad-picks">
+      ${card('online', 'Online course', 'globe', `${plural(n('online'), 'round')}`)}
+      ${card('onsite', 'In person course', 'home', `${plural(n('onsite'), 'round')}`)}
+    </div>
+    <button class="btn sec" style="margin-top:12px" onclick="setAcadKind('all')">Show both together</button>
+    <p class="hint" style="margin:10px 2px 0">You can switch at any time from the strip at the top of every Academy screen.</p>`;
+}
+
 /* ============ ACADEMY — OVERVIEW ============ */
 PAGES.academy_overview = async (c) => {
   const L = softLoader();
   // course money is the Payments page's: academy Approve, and the money switch
   const courseMoney = canApp('academy', 'approve') && seesMoneyUI();
-  const [sheet, students, rounds, homeworks, quizzes, videos, reminders] = await Promise.all([
+  const [sheet, students, allRounds, allHomeworks, allQuizzes, allVideos, reminders] = await Promise.all([
     L.maybe(courseMoney, '/api/finance/sheet', null),
     L.maybe(!courseMoney && canApp('academy', 'view'), '/api/users?role=trainee', []),
     L.maybe(canApp('academy', 'view') || canApp('classroom', 'own'), '/api/rounds', []),
@@ -860,16 +918,32 @@ PAGES.academy_overview = async (c) => {
     L.maybe(canApp('classroom', 'own') || canApp('academy', 'view'), '/api/videos', []),
     L.maybe(canApp('academy', 'edit') && seesMoneyUI(), '/api/reminders', []),
   ]);
-  const nStudents = sheet && sheet.totals ? sheet.totals.count : (students || []).length;
-  const tot = (sheet && sheet.totals) || null;
-  const open = (reminders || []).filter((r) => !r.done);
+  // Nothing is shown until he says which course he is looking at.
+  if (!acadKind()) { c.innerHTML = acadChooser(allRounds); return; }
+
+  // Every figure below counts only the chosen course. The sheet carries each
+  // student's round, so its totals are added up here rather than taken whole.
+  const rounds = acadKeep(allRounds, allRounds, (r) => r.id);
+  const videos = acadKeep(allRounds, allVideos, (v) => v.round_id);
+  const quizzes = acadKeep(allRounds, allQuizzes, (q) => q.round_id);
+  const homeworks = acadKeep(allRounds, allHomeworks, (h) => h.round_id);
+  const sheetRows = acadKeep(allRounds, (sheet && sheet.rows) || [], (r) => r.round_id);
+  const tot = sheet && sheet.totals
+    ? (acadRounds(allRounds)
+      ? sheetRows.reduce((a, r) => ({ count: a.count + 1, total_fee: a.total_fee + (r.total_fee || 0),
+        paid: a.paid + (r.paid || 0), remaining: a.remaining + (r.remaining || 0) }),
+      { count: 0, total_fee: 0, paid: 0, remaining: 0 })
+      : sheet.totals)
+    : null;
+  const nStudents = tot ? tot.count : acadKeep(allRounds, students, (u) => u.round_id).length;
+  const open = acadKeep(allRounds, (reminders || []).filter((r) => !r.done), (r) => r.round_id);
   const stats = ovStats([
     [big(nStudents), 'Students', pageAllowed('students') ? "go('students')" : ''],
     [big(rounds.length), 'Rounds', pageAllowed('rounds') ? "go('rounds')" : ''],
     tot ? [money0(tot.paid), 'Paid in', "go('finance')"] : [big(homeworks.length), 'Tasks set'],
     tot ? [money0(tot.remaining), 'Still owed', "go('finance')"] : [big(videos.length), 'Videos'],
   ]);
-  c.innerHTML = '<div class="home-lux">' + pageHead('Academy', 'graduation-cap') + stats +
+  c.innerHTML = '<div class="home-lux">' + pageHead('Academy', 'graduation-cap') + acadChips() + stats +
     brandGroup({
       name: 'Academy', kind: 'Dalia Bassel',
       c1: 'var(--primary-deep)', c2: 'var(--primary-mid)', glow: 'var(--primary-deep-rgb)',
@@ -1004,14 +1078,18 @@ window.setRole = async (id, role) => {
 
 /* ============ STUDENTS ============ */
 PAGES.students = async (c) => {
-  const [users, rounds, groups] = await Promise.all([GET('/api/users?role=trainee'), GET('/api/rounds'), GET('/api/groups')]);
+  const [allUsers, allRounds, allGroups] = await Promise.all([GET('/api/users?role=trainee'), GET('/api/rounds'), GET('/api/groups')]);
+  // only the course he is looking at: its students, its rounds, its groups
+  const users = acadKeep(allRounds, allUsers, (u) => u.round_id);
+  const rounds = acadKeep(allRounds, allRounds, (r) => r.id);
+  const groups = acadKeep(allRounds, allGroups, (g) => g.round_id);
   const rMap = Object.fromEntries(rounds.map((r) => [r.id, r.name]));
   const gMap = Object.fromEntries(groups.map((g) => [g.id, g.name]));
   window._students = { users, rounds, groups };
   const filter = window._stF || 'all';
   const list = users.filter((u) => filter === 'all' || u.round_id == filter);
   const canEditStudents = canApp('academy', 'edit'); // view only: look, do not change
-  c.innerHTML = pageHead('Students') +
+  c.innerHTML = pageHead('Students') + acadChips() +
     `${canEditStudents ? '<button class="btn list-add" onclick="editStudent()">＋ Add student</button>' : ''}
      ${chipsBar([['all', `All (${users.length})`], ...rounds.map((r) => [String(r.id), r.name])], String(filter), 'stFilter')}
      ${searchBox({ placeholder: 'Search student by name', value: window._stSearch || '', oninput: "window._stSearch=this.value; liveSearch(this.value,'#studentsList')" })}
@@ -1171,9 +1249,26 @@ window.delStudent = (id) => confirmDel('Delete this student and all their data?'
 /* ============ FINANCE (sheet + payments + reminders) ============ */
 PAGES.finance = async (c) => {
   if (noRight(c, 'finance')) return;
-  const [sheet, payments, reminders, users] = await Promise.all([
+  const [rawSheet, allPayments, allReminders, allUsers] = await Promise.all([
     GET('/api/finance/sheet'), GET('/api/payments'), GET('/api/reminders'), GET('/api/users?role=trainee'),
   ]);
+  // the course he is looking at, and nothing else. A payment belongs to the
+  // round its student is in, so it is kept by her round rather than its own.
+  const allRounds = await GET('/api/rounds').catch(() => []);
+  const inCourse = new Set(acadKeep(allRounds, allUsers, (u) => u.round_id).map((u) => Number(u.id)));
+  const users = allUsers.filter((u) => inCourse.has(Number(u.id)));
+  const payments = (allPayments || []).filter((x) => inCourse.has(Number(x.user_id)));
+  const reminders = (allReminders || []).filter((x) => inCourse.has(Number(x.user_id)));
+  const sheetRows = ((rawSheet && rawSheet.rows) || []).filter((r) => inCourse.has(Number(r.id)));
+  const sheet = !rawSheet ? rawSheet : {
+    ...rawSheet,
+    rows: sheetRows,
+    totals: acadRounds(allRounds)
+      ? sheetRows.reduce((a, r) => ({ count: a.count + 1, total_fee: a.total_fee + (r.total_fee || 0),
+        paid: a.paid + (r.paid || 0), remaining: a.remaining + (r.remaining || 0) }),
+      { count: 0, total_fee: 0, paid: 0, remaining: 0 })
+      : rawSheet.totals,
+  };
   window._fin = { users, sheet, payments };
   const tab = window._finTab || 'sheet';
   let inner = '';
@@ -1269,7 +1364,7 @@ PAGES.finance = async (c) => {
       ${mine.some((r) => r.done) ? `<div class="sec-title">Already paid</div>
         <div class="card list">${mine.filter((r) => r.done).map(row).join('')}</div>` : ''}`;
   }
-  c.innerHTML = pageHead('Payments') +
+  c.innerHTML = pageHead('Payments') + acadChips() +
     tabsBar([['sheet', 'Sheet', 'clipboard'], ['pay', 'Payments', 'credit-card'], ['rem', 'Coming in', 'calendar']], tab, 'finTab') + inner;
 };
 window.finTab = (t) => { window._finTab = t; go('finance'); };
@@ -1468,10 +1563,12 @@ window.delReminder = (id) => confirmDel('Delete reminder?', async () => { await 
 
 /* ============ ROUNDS & GROUPS ============ */
 PAGES.rounds = async (c) => {
-  const [rounds, groups, users] = await Promise.all([GET('/api/rounds'), GET('/api/groups'), GET('/api/users?role=trainee')]);
+  const [allRounds, allGroups, users] = await Promise.all([GET('/api/rounds'), GET('/api/groups'), GET('/api/users?role=trainee')]);
+  const rounds = acadKeep(allRounds, allRounds, (r) => r.id);
+  const groups = acadKeep(allRounds, allGroups, (g) => g.round_id);
   const cnt = (rid) => users.filter((u) => u.round_id === rid).length;
   const gcnt = (gid) => users.filter((u) => u.group_id === gid).length;
-  c.innerHTML = pageHead('Rounds & Groups') +
+  c.innerHTML = pageHead('Rounds & Groups') + acadChips() +
     `<div class="btn-row"><button class="btn" onclick="addRound()">＋ Round</button><button class="btn sec" onclick="addGroup()">＋ Group</button></div>
     ${rounds.length ? rounds.map((r) => `<div class="card list">
       ${listRow({ icon: String(r.number || '#'), onclick: `openRound(${Number(r.id)})`,

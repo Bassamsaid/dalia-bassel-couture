@@ -569,6 +569,22 @@ tfoot td{font-weight:600;background:var(--tint);color:var(--ink);border-top:2px 
   border:1.5px solid var(--line);border-radius:22px;padding:7px 14px;font-size:12px;cursor:pointer;font-weight:600;
   letter-spacing:.3px;white-space:nowrap;transition:all .18s}
 .filters{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;margin-bottom:8px}
+
+/* ===== Academy: which of the two courses =====
+   The screen the Academy opens on. Two targets, side by side, each big enough
+   to be hit with a thumb without looking. */
+.acad-picks{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.acad-pick{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  min-height:138px;padding:20px 12px;border:1px solid var(--line);border-radius:16px;
+  background:var(--card);color:var(--ink);font:inherit;text-align:center;cursor:pointer;
+  transition:border-color .15s,transform .1s}
+.acad-pick:active{transform:scale(.985)}
+.acad-pick:hover{border-color:var(--primary-line)}
+.acad-pick-ic{display:flex;align-items:center;justify-content:center;width:52px;height:52px;
+  border-radius:14px;background:var(--primary-pale);color:var(--primary)}
+.acad-pick-t{font-size:15px;font-weight:700;line-height:1.3}
+.acad-pick-s{font-size:12px;color:var(--muted)}
+@media (max-width:340px){.acad-picks{grid-template-columns:1fr}}
 .filters::-webkit-scrollbar{display:none}
 .muted{color:var(--muted)}
 .right{text-align:end}
