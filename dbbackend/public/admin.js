@@ -1864,6 +1864,10 @@ PAGES.round = async (c) => {
         : r.remaining > 0 ? money(r.remaining) : r.total_fee ? '✓ Paid' : 'No fee',
       amountCls: r.over > 0 ? '' : r.remaining > 0 ? 'warn' : 'muted',
       amountSub: r.over <= 0 && r.remaining > 0 ? 'left' : '',
+      // how much of her fee is in. An overpayment fills the bar and no more —
+      // the figure beside it is already saying "+2,000 overpaid".
+      bar: r.total_fee ? { done: r.paid, total: r.total_fee,
+        label: `${moneyText(r.paid)} of ${moneyText(r.total_fee)} paid` } : null,
       end: r.over > 0 || (r.total_fee && r.remaining <= 0) ? ''
         : `<button class="btn sm ghost" onclick="addPaymentFor(${Number(r.id)})">＋ Pay</button>` });
     inner = kpis([['Total', money0(tot.fee)], ['Paid', money0(tot.paid), 'ok'], ['Remaining', money0(tot.rem), tot.rem ? 'warn' : 'ok']]) +
@@ -2688,6 +2692,9 @@ PAGES.dresses = async (c) => {
       amount: !seeMoney ? '' : d.price ? money(d.price) : '<span class="muted">—</span>',
       amountSub: !seeMoney ? '' : !d.price ? 'no price yet'
         : left ? `<span class="warn">${num0(left)} left</span>` : '<span class="ok">paid</span>',
+      // how much of this dress is paid for. Not for staff, who are not shown money.
+      bar: seeMoney && d.price ? { done: Math.max(0, (d.price || 0) - left), total: d.price,
+        label: `${moneyText(Math.max(0, (d.price || 0) - left))} of ${moneyText(d.price)} paid` } : null,
     });
   };
   c.innerHTML = pageHead('Dresses', 'dress') +

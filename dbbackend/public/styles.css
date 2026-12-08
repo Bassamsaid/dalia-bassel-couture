@@ -2997,3 +2997,15 @@ label .hint{text-transform:none;letter-spacing:0;font-size:12px;font-weight:400}
     transition-duration:.01ms!important;scroll-behavior:auto!important}
   .spinner{animation-duration:.8s!important;animation-iteration-count:infinite!important}
 }
+
+/* ---------- A row's money, as a bar ----------
+   "39,000 left" is a figure that has to be read. The bar under it is read
+   without reading: how much of this dress, or this student's fee, is in. */
+.list-row.has-bar{flex-direction:column;align-items:stretch;gap:7px;padding-bottom:13px}
+.list-row.has-bar>.lr-line{display:flex;align-items:center;gap:10px;min-height:56px}
+.lr-bar{height:5px;border-radius:4px;background:var(--soft);overflow:hidden}
+.lr-bar>span{display:block;height:100%;border-radius:4px;transform-origin:left center;
+  background:linear-gradient(90deg,var(--ok) 0%,var(--ok-2) 100%);
+  animation:growBar .72s cubic-bezier(.22,1,.36,1) both}
+/* paid in full reads lighter, so a wall of full bars does not shout */
+.lr-bar.full>span{background:linear-gradient(90deg,var(--ok-2) 0%,var(--ok-light) 100%)}

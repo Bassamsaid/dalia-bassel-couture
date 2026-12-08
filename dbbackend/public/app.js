@@ -808,7 +808,7 @@ async function boot() {
     navigator.serviceWorker.register('/sw.js').then((reg) => { try { reg.update(); } catch (e) {} }).catch(() => {});
   }
 }
-const APP_VERSION = 'v235';
+const APP_VERSION = 'v236';
 // manual escape hatch: clear caches + unregister SW + hard reload
 window.forceUpdate = async () => {
   try { if ('caches' in window) { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } } catch (e) {}
@@ -1698,10 +1698,25 @@ function listRow(o = {}) {
   } else if (o.more) {
     more = `<button type="button" class="icon-btn plain lr-more" onclick="event.stopPropagation();${o.more}" aria-label="More actions" title="More actions">•••</button>`;
   }
+  // bar: {done, total} — how much of the row's money is in, drawn under it.
+  // "39,000 left" is a figure to read; the bar is read without reading. Only
+  // where the total is real, so a dress with no price yet keeps its one line.
+  let bar = '';
+  if (o.bar) {
+    const total = Number(o.bar.total || 0);
+    const done = Math.max(0, Number(o.bar.done || 0));
+    if (total > 0) {
+      const pct = Math.max(0, Math.min(100, (done / total) * 100));
+      bar = `<div class="lr-bar${pct >= 99.5 ? ' full' : ''}" role="img" aria-label="${esc(o.bar.label || `${Math.round(pct)}% paid`)}">`
+        + `<span style="width:${pct.toFixed(2)}%"></span></div>`;
+    }
+  }
   const open = o.onclick ? ` onclick="${o.onclick}" role="button" tabindex="0"` : '';
-  return `<div class="list-row${o.onclick ? ' tap' : ''}${o.cls ? ' ' + esc(o.cls) : ''}"${open}${o.attrs ? ' ' + o.attrs : ''}>${pic}`
-    + `<div class="lr-main"><div class="lr-t">${t}</div>${o.sub ? `<div class="lr-d">${o.sub}</div>` : ''}</div>`
-    + `${amt}${o.end || ''}${more}${o.onclick && !more ? '<span class="lr-chev" aria-hidden="true">›</span>' : ''}</div>`;
+  const line = `${pic}<div class="lr-main"><div class="lr-t">${t}</div>${o.sub ? `<div class="lr-d">${o.sub}</div>` : ''}</div>`
+    + `${amt}${o.end || ''}${more}${o.onclick && !more ? '<span class="lr-chev" aria-hidden="true">›</span>' : ''}`;
+  const cls = `list-row${o.onclick ? ' tap' : ''}${bar ? ' has-bar' : ''}${o.cls ? ' ' + esc(o.cls) : ''}`;
+  return `<div class="${cls}"${open}${o.attrs ? ' ' + o.attrs : ''}>`
+    + (bar ? `<div class="lr-line">${line}</div>${bar}` : line) + '</div>';
 }
 window.rowActions = (i) => { const a = _rowActs[i]; if (a) actionSheet(a); };
 /* The small sheet behind a row's "•••": the same actions the row's icons used
@@ -2031,6 +2046,10 @@ function stagger(root) {
     for (const el of g.children) {
       if (i > 9) break;
       el.style.animationDelay = (i * 34) + 'ms';
+      // a row's money bar fills just behind the row itself: let it start on
+      // time and it has finished growing before the row it belongs to is there
+      const fill = el.querySelector(':scope > .lr-bar > span');
+      if (fill) fill.style.animationDelay = (i * 34 + 130) + 'ms';
       i += 1;
     }
   });
