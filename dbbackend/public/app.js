@@ -808,7 +808,7 @@ async function boot() {
     navigator.serviceWorker.register('/sw.js').then((reg) => { try { reg.update(); } catch (e) {} }).catch(() => {});
   }
 }
-const APP_VERSION = 'v234';
+const APP_VERSION = 'v235';
 // manual escape hatch: clear caches + unregister SW + hard reload
 window.forceUpdate = async () => {
   try { if ('caches' in window) { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } } catch (e) {}
@@ -1498,11 +1498,15 @@ function go(page, opts = {}) {
     // puts it there, and if it has not, it is added here
     if (page === 'profile' && !c.querySelector('.pf-extras')) c.insertAdjacentHTML('beforeend', profileExtrasHtml());
     lazyImgs('#content'); watchVideos(c); showActiveChip(c);
+    // the screen has drawn: let it arrive, a piece at a time, and count up
+    // whatever figures it carries
+    c.classList.add('in'); stagger(c); runCounters(c);
   }).catch((e) => {
     if (seq !== navSeq) return;
     // a page that could not load says so in red, with a way to try again — it
     // must never look like an empty list, and never show the server's own word
     c.innerHTML = errorBlock(e);
+    c.classList.add('in');
   });
   else c.innerHTML = empty('Coming soon', 'wrench');
 }
@@ -2013,6 +2017,25 @@ window.dismissPasskeyOffer = () => {
   } catch (e) {}
   closeModal();
 };
+
+/* The pieces of a screen land a frame apart instead of all together: a list
+   that arrives in one block reads as a picture of a list; the same list a frame
+   apart reads as the app putting it there. Capped at ten, so a long list is not
+   still arriving a second after it was asked for, and skipped outright when the
+   phone has asked for less movement — the CSS holds no delay of its own, so
+   skipping it leaves everything arriving at once rather than not at all. */
+function stagger(root) {
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  (root || document).querySelectorAll('.apps-grid,.card.list,.kpis').forEach((g) => {
+    let i = 0;
+    for (const el of g.children) {
+      if (i > 9) break;
+      el.style.animationDelay = (i * 34) + 'ms';
+      i += 1;
+    }
+  });
+}
+window.stagger = stagger;
 
 /* ---------- count-up for stat numbers: <div class="n" data-count="70000" data-fmt="money"> ---------- */
 function runCounters(root) {
