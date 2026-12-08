@@ -2958,3 +2958,42 @@ label .hint{text-transform:none;letter-spacing:0;font-size:12px;font-weight:400}
 .stat .n,.stat b,.stat .m,.t-fig,.kpi-v,.lr-amt,.ht-v,.pl-amt,.inv-total,.tr-v,.lh-big,
 .home-lux .bk-net-v,.dp-tot-v,.pr-card .pr-v,.pay-wait .pw-v,.sal-net-v,.ps-net-v,.home-lux .bk-line.net .bk-v{
   font-family:var(--sans);font-weight:600;font-variant-numeric:tabular-nums lining-nums;letter-spacing:-.2px}
+
+/* ===== 12 · Motion: the app moves when it changes =====
+   Three things, in order of how much they carry: a screen arrives rather than
+   appearing; the things on it come in one after another rather than all at
+   once; and anything that answers the finger says so. */
+
+/* A screen arrives. .page-view is the box go() makes for every visit, so this
+   is one rule for every screen in the app. The class is added when the page has
+   drawn, not when it is asked for — otherwise the only thing that fades in is
+   the spinner, and the page itself still pops. */
+@keyframes pageIn{from{opacity:0;transform:translateY(9px)}to{opacity:1;transform:none}}
+.page-view.in{animation:pageIn .3s cubic-bezier(.22,1,.36,1) both}
+
+/* ...and the pieces on it land a frame apart. stagger() in app.js sets the
+   delay; a list that arrives in one block reads as a picture of a list. */
+@keyframes riseIn{from{opacity:0;transform:translateY(9px)}to{opacity:1;transform:none}}
+.apps-grid>.app-tile,.card.list>.list-row,.kpis>.kpi{animation:riseIn .38s cubic-bezier(.22,1,.36,1) both}
+
+/* a bar fills; it is not simply full */
+@keyframes growBar{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+.prog-bar>span{transform-origin:left center;animation:growBar .72s cubic-bezier(.22,1,.36,1) both}
+
+/* what answers the finger says so, in the 140ms before the screen changes */
+.list-row.tap{transition:background .14s ease,transform .14s ease}
+.list-row.tap:active{transform:scale(.988)}
+.apps-card,.home-top,.kpi{transition:transform .14s ease}
+.apps-card:active,.home-top:active{transform:scale(.985)}
+.bottomnav button .ic{transition:transform .22s cubic-bezier(.34,1.56,.64,1)}
+.bottomnav button.active .ic{transform:translateY(-2px) scale(1.06)}
+
+/* One switch for a phone that asks for less movement. The four per-rule
+   exceptions further up the file still stand; this covers everything they do
+   not, which until now was most of it. The spinner is exempt: a spinner that
+   does not spin is a bug, not a kindness. */
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;
+    transition-duration:.01ms!important;scroll-behavior:auto!important}
+  .spinner{animation-duration:.8s!important;animation-iteration-count:infinite!important}
+}
