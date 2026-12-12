@@ -959,9 +959,14 @@ function seesWholeClass(user) { return can(user, 'classroom', 'view') || can(use
 api['GET /api/videos'] = async (req, res, user) => {
   if (!requireAuth(user, res)) return;
   const withNames = 'SELECT v.*, (SELECT name FROM rounds WHERE id=v.round_id) round_name, (SELECT name FROM groups WHERE id=v.group_id) group_name FROM videos v';
-  if (seesWholeClass(user)) return send(res, 200, await db.prepare(withNames + ' ORDER BY v.id DESC').all());
+  // A COURSE IS NOT A FEED. These were coming back newest first, so a student
+  // opening her course met the last lesson and had to scroll to the bottom to
+  // start. Lesson order is the position the studio gave it, and the order it
+  // was uploaded in where none was given — never the reverse.
+  const inOrder = ' ORDER BY COALESCE(v.position, 2147483647) ASC, v.id ASC';
+  if (seesWholeClass(user)) return send(res, 200, await db.prepare(withNames + inOrder).all());
   // students: their round's content, and only their group (or round-wide items with no group)
-  send(res, 200, await db.prepare(withNames + ' WHERE (v.round_id IS NULL OR v.round_id=?) AND (v.group_id IS NULL OR v.group_id=?) ORDER BY v.id DESC').all(user.round_id || -1, user.group_id || -1));
+  send(res, 200, await db.prepare(withNames + ' WHERE (v.round_id IS NULL OR v.round_id=?) AND (v.group_id IS NULL OR v.group_id=?)' + inOrder).all(user.round_id || -1, user.group_id || -1));
 };
 api['POST /api/videos'] = async (req, res, user) => {
   // staff (classroom View) have always uploaded course videos/photos, so View is enough here
@@ -969,7 +974,15 @@ api['POST /api/videos'] = async (req, res, user) => {
   const b = await readBody(req);
   const file = b.file && b.file.startsWith('data:') ? await saveImage(b.file, '.mp4') : null;
   const kind = b.kind === 'onsite' ? 'onsite' : 'online';
-  const r = await db.prepare('INSERT INTO videos (round_id,group_id,title,description,url,file,kind) VALUES (?,?,?,?,?,?,?)').run(b.round_id || null, b.group_id || null, b.title, b.description || null, b.url || null, file, kind);
+  // Where it sits in the course. Given a number, that is the number. Given
+  // nothing, it goes after the last lesson of the same round, so uploading in
+  // teaching order needs no thought and reordering later is still possible.
+  let position = Number(b.position);
+  if (!Number.isFinite(position) || position <= 0) {
+    const last = await db.prepare('SELECT MAX(COALESCE(position,0)) n FROM videos WHERE round_id IS ?').get(b.round_id || null);
+    position = ((last && last.n) || 0) + 1;
+  }
+  const r = await db.prepare('INSERT INTO videos (round_id,group_id,title,description,url,file,kind,position) VALUES (?,?,?,?,?,?,?,?)').run(b.round_id || null, b.group_id || null, b.title, b.description || null, b.url || null, file, kind, Math.round(position));
   await notifyRoles('admin', { type: 'course', title: `New lesson / video: ${b.title || ''}`, body: `${user.name} added new course content`, link_page: 'courses', actor_name: user.name }, user.id);
   send(res, 200, { id: r.lastInsertRowid });
 };

@@ -398,11 +398,17 @@ PAGES.courses_trainee = async (c) => {
   // a record with no title, no file and no link has nothing to show — skip it
   // rather than draw an empty card
   const videos = (await GET('/api/videos')).filter((v) => v.title || v.file || v.url);
+  // The server hands them over in teaching order, so the number beside each one
+  // is simply its place in the list. It is there so she can see where the
+  // course starts and how much of it is still ahead of her.
   c.innerHTML = title('My course', '') +
-    (videos.length ? videos.map((v) => `<div class="card">
-      <div class="t-card">${esc(v.title)}</div>
+    (videos.length
+      ? `<p class="hint page-intro">${videos.length} lesson${videos.length === 1 ? '' : 's'}, in the order they are taught.</p>`
+        + videos.map((v, i) => `<div class="card lesson">
+      <div class="lesson-h"><span class="lesson-n">${i + 1}</span><div class="t-card">${esc(v.title)}</div></div>
       ${v.description ? `<div class="note-body">${esc(v.description)}</div>` : ''}
-      ${videoEmbed(v)}</div>`).join('') : empty('No videos in your course yet', 'play', 'Your teacher\'s videos will show here.'));
+      ${videoEmbed(v)}</div>`).join('')
+      : empty('No videos in your course yet', 'play', 'Your teacher\'s videos will show here.'));
 };
 
 /* ============ STUDENT TASKS ============ */

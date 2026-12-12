@@ -1,6 +1,6 @@
 // Dalia Bassel Couture — service worker: network-first shell, cache-first images
 // The version here and APP_VERSION in app.js move together.
-const CACHE = 'dalia-v242';
+const CACHE = 'dalia-v243';
 const IMG_CACHE = 'dalia-img'; // uploaded files have immutable names -> safe to cache forever
 const ASSETS = ['/', '/index.html', '/app', '/app.html', '/styles.css', '/app.js', '/admin.js', '/stock.js', '/stock.css', '/portal.js', '/manifest.json', '/icon.svg',
   '/fonts/Inter-latin.woff2', '/fonts/Inter-latin-ext.woff2', '/fonts/CormorantGaramond-latin.woff2', '/fonts/CormorantGaramond-latin-ext.woff2'];
