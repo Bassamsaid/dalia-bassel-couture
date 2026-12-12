@@ -187,7 +187,8 @@ html.js .rv.in{opacity:1;transform:none}
 .her p{color:rgba(255,255,255,.76);margin-bottom:18px;max-width:54ch;font-size:16.5px}
 .her .portrait{aspect-ratio:4/5;border-radius:4px;overflow:hidden;position:relative;
   background:linear-gradient(150deg,#2a1d3f,#3c2550 48%,#4a2446)}
-.her .portrait img{width:100%;height:100%;object-fit:cover}
+.her .portrait picture{position:relative;z-index:1;display:block;width:100%;height:100%}
+.her .portrait img{width:100%;height:100%;object-fit:cover;object-position:50% 32%}
 .her .portrait .mono{position:absolute;inset:0;display:grid;place-items:center;
   font-family:var(--serif);font-size:84px;letter-spacing:6px;color:rgba(255,255,255,.14)}
 .her .ig{display:inline-flex;align-items:center;gap:9px;margin-top:12px;font-size:14px;
@@ -339,7 +340,13 @@ footer .btm{margin-top:40px;padding-top:24px;border-top:1px solid var(--line-dar
 <section class="her" id="dalia">
   <div class="wrap">
     <div class="grid">
-      <div class="portrait rv" id="portrait"><div class="mono" aria-hidden="true">DB</div></div>
+      <div class="portrait rv" id="portrait">
+        <div class="mono" aria-hidden="true">DB</div>
+        <picture>
+          <source srcset="/gallery/dalia.webp" type="image/webp">
+          <img src="/gallery/dalia.jpg" alt="Dalia Bassel" loading="lazy" decoding="async">
+        </picture>
+      </div>
       <div class="rv">
         <p class="lbl">The founder</p>
         <h2>Dalia Bassel</h2>
