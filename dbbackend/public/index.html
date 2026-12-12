@@ -181,6 +181,29 @@ html.js .rv.in{opacity:1;transform:none}
   color:var(--lav);border-bottom:1px solid rgba(196,176,247,.35);padding-bottom:3px}
 
 /* ─────────── academy ─────────── */
+/* what the academy has actually done, as four figures and nothing else */
+.tally{display:grid;grid-template-columns:repeat(4,1fr);margin-top:56px;
+  border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.tally div{padding:30px 22px 28px;border-left:1px solid var(--line)}
+.tally div:first-child{border-left:0;padding-left:0}
+.tally b{display:block;font-family:var(--serif);font-size:clamp(38px,5vw,62px);font-weight:400;
+  line-height:1;letter-spacing:-1px}
+.tally sup{font-size:.44em;vertical-align:super;color:var(--purple);margin-left:2px}
+.tally span{display:block;margin-top:10px;font-size:12px;letter-spacing:1.4px;text-transform:uppercase;color:var(--muted)}
+@media(max-width:760px){
+  .tally{grid-template-columns:1fr 1fr}
+  .tally div{padding:22px 16px;border-top:1px solid var(--line)}
+  .tally div:nth-child(-n+2){border-top:0}
+  .tally div:nth-child(odd){border-left:0;padding-left:0}
+}
+/* the one thing nobody else teaches from */
+.method{display:grid;grid-template-columns:.62fr 1.38fr;gap:clamp(24px,5vw,70px);
+  margin-top:clamp(50px,6vw,74px);padding-bottom:clamp(44px,5vw,64px);border-bottom:1px solid var(--line)}
+@media(max-width:760px){.method{grid-template-columns:1fr;gap:16px}}
+.method h3{font-family:var(--serif);font-size:clamp(34px,4.6vw,54px);font-weight:400;line-height:1;
+  letter-spacing:-.5px;margin-top:14px;
+  background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.method p{color:var(--muted);font-size:clamp(16px,1.9vw,18px);line-height:1.7;max-width:56ch}
 .acad .two{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:52px}
 @media(max-width:860px){.acad .two{grid-template-columns:1fr}}
 .c{background:var(--white);border:1px solid var(--line);border-radius:6px;padding:clamp(28px,3.4vw,42px);
@@ -303,6 +326,10 @@ footer .btm{margin-top:40px;padding-top:24px;border-top:1px solid var(--line-dar
         <h2>Dalia Bassel</h2>
         <p>Dalia Bassel Couture is an Egyptian house doing two things at once: making dresses
            for one person, and teaching the craft to the people who want to make them.</p>
+        <p>Dalia is the first instructor to teach from her own modified professional
+           pattern — <strong>Profilé</strong>. It is a working method rather than a theory:
+           a way of drafting that takes a student from a measurement to a finished garment
+           without borrowing from anybody else's system.</p>
         <p>The academy came out of the atelier, not the other way round. What is taught is what
            is used on the floor — the same patterns, the same order of work, the same finishing.
            Nothing is simplified for the classroom.</p>
@@ -318,9 +345,31 @@ footer .btm{margin-top:40px;padding-top:24px;border-top:1px solid var(--line-dar
   <div class="wrap">
     <div class="rv">
       <p class="lbl">The academy</p>
-      <h2>Learn the craft, not the shortcut.</h2>
-      <p class="lede">Taught in rounds, in a small group, to the same methods the atelier works
-        to. Two ways to take it — pick the one that fits your life.</p>
+      <h2>Seven to a group. Fifty to a round.</h2>
+      <p class="lede">The Fashion Design Course opens its seventh round. It runs twice a year,
+        and applications come in from across the Arab world — but fifty places are taken, and
+        those fifty are split into groups of seven. That number is the point: seven is small
+        enough that your hands are watched while they work.</p>
+    </div>
+
+    <div class="tally rv">
+      <div><b>300<sup>+</sup></b><span>Trained at the atelier</span></div>
+      <div><b>250<sup>+</sup></b><span>Trained online</span></div>
+      <div><b>100<sup>+</sup></b><span>Through the two-week workshops</span></div>
+      <div><b>7<sup>th</sup></b><span>Round now opening</span></div>
+    </div>
+
+    <div class="method rv">
+      <div>
+        <p class="lbl">The method</p>
+        <h3>Profilé</h3>
+      </div>
+      <div>
+        <p>Dalia is the first instructor to teach from her own modified professional pattern.
+          Profilé carries you from a set of measurements to a finished garment in one system,
+          so the course does not send you looking for a second one — and it ends where most
+          courses stop: with how to open your own fashion business and run it.</p>
+      </div>
     </div>
     <div class="two">
       <div class="c rv">
