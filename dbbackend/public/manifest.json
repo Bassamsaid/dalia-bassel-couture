@@ -2,7 +2,7 @@
   "name": "Dalia Bassel Couture",
   "short_name": "Dalia Bassel",
   "description": "Couture academy — courses, dresses, students & staff",
-  "start_url": "/",
+  "start_url": "/app",
   "display": "standalone",
   "background_color": "#f6f4fb",
   "theme_color": "#7c3aed",
@@ -10,6 +10,11 @@
   "lang": "en",
   "dir": "ltr",
   "icons": [
-    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
   ]
 }
