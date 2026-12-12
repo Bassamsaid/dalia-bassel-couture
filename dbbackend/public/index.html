@@ -99,7 +99,19 @@ html.js .rv.in{opacity:1;transform:none}
 /* ─────────── hero: ink, with light moving across it like silk ─────────── */
 .hero{position:relative;min-height:100svh;display:flex;flex-direction:column;justify-content:center;
   background:var(--ink);color:var(--white);overflow:hidden;padding:120px 0 90px}
-.silk{position:absolute;inset:-30%;pointer-events:none;
+/* The gown carries the screen; the ink is laid over it so the words stay
+   readable whatever the photograph happens to be doing behind them. */
+.hero-img{position:absolute;inset:0;z-index:0}
+.hero-img img{width:100%;height:100%;object-fit:cover;object-position:78% 40%}
+.hero::after{content:"";position:absolute;inset:0;z-index:1;pointer-events:none;
+  background:linear-gradient(98deg,rgba(20,16,26,.96) 0%,rgba(20,16,26,.88) 32%,
+    rgba(20,16,26,.5) 56%,rgba(20,16,26,.14) 80%,rgba(20,16,26,.3) 100%)}
+@media(max-width:860px){
+  .hero-img img{object-position:66% 30%}
+  .hero::after{background:linear-gradient(176deg,rgba(20,16,26,.92) 0%,rgba(20,16,26,.78) 34%,
+    rgba(20,16,26,.72) 60%,rgba(20,16,26,.9) 100%)}
+}
+.silk{z-index:2;position:absolute;inset:-30%;pointer-events:none;opacity:.38;mix-blend-mode:screen;
   background:
     radial-gradient(42% 38% at 22% 28%,rgba(124,58,237,.38),transparent 62%),
     radial-gradient(38% 34% at 78% 24%,rgba(226,74,139,.26),transparent 60%),
@@ -109,16 +121,16 @@ html.js .rv.in{opacity:1;transform:none}
   0%{transform:translate3d(-3%,-2%,0) scale(1)}
   50%{transform:translate3d(3%,2%,0) scale(1.08)}
   100%{transform:translate3d(-2%,3%,0) scale(1.03)}}
-.hero .wrap{position:relative;z-index:1}
+.hero .wrap{position:relative;z-index:3}
 .hero .lbl{color:var(--lav)}
 .hero h1{font-family:var(--serif);font-weight:400;line-height:.92;letter-spacing:-.02em;margin:26px 0 0}
-.hero h1 .l1{display:block;font-size:clamp(46px,12.2vw,142px)}
-.hero h1 .l2{display:block;font-size:clamp(46px,12.2vw,142px);font-style:italic;
+.hero h1 .l1{display:block;font-size:clamp(46px,10.4vw,98px)}
+.hero h1 .l2{display:block;font-size:clamp(46px,10.4vw,98px);font-style:italic;
   background:linear-gradient(100deg,#c4b0f7 0%,#e8a6cd 58%,#f7c9dd 100%);
   -webkit-background-clip:text;background-clip:text;color:transparent}
 .hero .say{margin-top:34px;font-size:clamp(17px,2.1vw,21px);color:rgba(255,255,255,.76);max-width:46ch;line-height:1.66}
 .hero .acts{display:flex;flex-wrap:wrap;gap:14px;margin-top:44px}
-.hero .cue{position:absolute;left:0;right:0;bottom:30px;text-align:center;z-index:1;
+.hero .cue{position:absolute;left:0;right:0;bottom:30px;text-align:center;z-index:3;
   font-size:10px;letter-spacing:3.2px;text-transform:uppercase;color:rgba(255,255,255,.42)}
 .hero .cue span{display:block;width:1px;height:38px;margin:12px auto 0;
   background:linear-gradient(rgba(255,255,255,.5),transparent);animation:fall 2.4s ease-in-out infinite}
@@ -149,6 +161,7 @@ html.js .rv.in{opacity:1;transform:none}
 @media(max-width:880px){.gal{grid-template-columns:repeat(2,1fr);gap:12px}}
 @media(max-width:520px){.gal{grid-template-columns:1fr}}
 .gal figure{position:relative;margin:0;overflow:hidden;border-radius:4px;background:var(--paper);aspect-ratio:3/4}
+.gal picture{display:block;width:100%;height:100%}
 .gal img{width:100%;height:100%;object-fit:cover;transition:transform 1.1s var(--ease)}
 .gal figure:hover img{transform:scale(1.045)}
 .gal figcaption{position:absolute;left:0;right:0;bottom:0;padding:26px 20px 18px;color:#fff;
@@ -258,6 +271,12 @@ footer .btm{margin-top:40px;padding-top:24px;border-top:1px solid var(--line-dar
 <main id="top">
 
 <section class="hero">
+  <div class="hero-img" aria-hidden="true">
+    <picture>
+      <source srcset="/gallery/hero.webp" type="image/webp">
+      <img src="/gallery/hero.jpg" alt="" fetchpriority="high" decoding="async">
+    </picture>
+  </div>
   <div class="silk" aria-hidden="true"></div>
   <div class="wrap">
     <p class="lbl">Couture house &amp; academy · Egypt</p>
@@ -463,10 +482,18 @@ footer .btm{margin-top:40px;padding-top:24px;border-top:1px solid var(--line-dar
 
   /* ── The work ──────────────────────────────────────────────────────────
      Put the photographs here and the gallery turns itself on. One line each:
-       { src: '/gallery/name.jpg', alt: 'what it is', cap: 'the caption' }
+       { n: 'file-name', alt: 'what it is', cap: 'the caption' }
+     where /gallery/<n>.webp and /gallery/<n>.jpg both exist.
      The section hides itself while this is empty, so the page never shows an
      empty frame or a broken picture. */
-  var WORK = [];
+  var WORK = [
+    { n: 'bridal-ruffles', alt: 'Bridal gown with a hood and a long ruffled tulle train', cap: 'Bridal — ruffled tulle train' },
+    { n: 'olive-chiffon',  alt: 'Olive chiffon evening gown with a beaded bodice', cap: 'Olive chiffon, beaded bodice' },
+    { n: 'blush-beaded',   alt: 'Blush gown beaded throughout, with long sleeves and a train', cap: 'Blush, beaded throughout' },
+    { n: 'bridal-crystal', alt: 'White bridal ball gown with crystal lines down the skirt', cap: 'Bridal — crystal-set ball gown' },
+    { n: 'gold-fringe',    alt: 'Gold beaded bodice over a long gold fringe skirt', cap: 'Gold fringe, beaded bodice' },
+    { n: 'atelier-box',    alt: 'A finished gown folded into the house box', cap: 'Boxed, ready to leave the atelier' },
+  ];
 
   var gal = $('#gal');
   if (gal) {
@@ -478,8 +505,10 @@ footer .btm{margin-top:40px;padding-top:24px;border-top:1px solid var(--line-dar
       document.querySelectorAll('a[href="#work"]').forEach(function (a) { a.remove(); });
     } else {
       gal.innerHTML = WORK.map(function (w, i) {
-        return '<figure' + (i > 5 ? ' data-extra="1"' : '') + '>'
-          + '<img src="' + w.src + '" alt="' + (w.alt || '') + '" loading="' + (i < 3 ? 'eager' : 'lazy') + '" decoding="async">'
+        return '<figure><picture>'
+          + '<source srcset="/gallery/' + w.n + '.webp" type="image/webp">'
+          + '<img src="/gallery/' + w.n + '.jpg" alt="' + (w.alt || '') + '"'
+          + ' loading="' + (i < 3 ? 'eager' : 'lazy') + '" decoding="async"></picture>'
           + (w.cap ? '<figcaption>' + w.cap + '</figcaption>' : '') + '</figure>';
       }).join('');
     }
@@ -511,8 +540,33 @@ footer .btm{margin-top:40px;padding-top:24px;border-top:1px solid var(--line-dar
       });
     }, { rootMargin: '200px 0px 100px 0px', threshold: .02 });
     rv.forEach(function (e) { io.observe(e); });
-    // the net: by now a reader has seen the first screen and nothing below it
-    // has been reached, so showing it costs no one the animation
+
+    // A second guard, because the first one can be outrun. Scroll quickly while
+    // the photographs are still loading and the page grows under you: a block
+    // can be stepped over before the observer has looked at it, and then it
+    // simply never appears. This sweeps up anything already past the fold.
+    var ticking = false;
+    var sweep = function () {
+      var vh = window.innerHeight;
+      for (var i = 0; i < rv.length; i++) {
+        var e = rv[i];
+        if (!e.classList.contains('in') && e.getBoundingClientRect().top < vh) e.classList.add('in');
+      }
+    };
+    window.addEventListener('scroll', function () {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(function () { ticking = false; sweep(); });
+    }, { passive: true });
+    // Scrolling is not the only way the page moves: every photograph that
+    // finishes loading changes its height under whatever is below it. Sweep
+    // when they land, and a few times early on, because the last scroll of a
+    // fast flick can settle without sending one more event.
+    window.addEventListener('load', sweep);
+    [500, 1200, 2200, 3200].forEach(function (t) { setTimeout(sweep, t); });
+
+    // and the net under both: by now a reader has seen the first screen and
+    // reached nothing below it, so showing the rest costs no one the animation
     setTimeout(showAll, 4000);
   }
 
