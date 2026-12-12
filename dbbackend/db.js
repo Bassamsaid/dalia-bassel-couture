@@ -667,6 +667,11 @@ const ready = (async () => {
   await tryExec("ALTER TABLE about ADD COLUMN img_zoom TEXT");
   await tryExec("ALTER TABLE about ADD COLUMN img_shape TEXT");
   await tryExec("ALTER TABLE videos ADD COLUMN kind TEXT DEFAULT 'online'"); // online | onsite (in-person)
+  // Where a lesson sits in its course. A course is watched in the order it is
+  // taught, which is not the order it happened to be uploaded in, and certainly
+  // not the reverse of it. Blank for everything already there, so those keep
+  // falling back to the order they went in.
+  await tryExec('ALTER TABLE videos ADD COLUMN position INTEGER');
   await tryExec("ALTER TABLE payments ADD COLUMN method TEXT DEFAULT 'transfer'"); // transfer | cash
   // A student abroad pays in her own money. `amount` stays what landed in
   // Egyptian pounds — every total, balance and sheet already reads it and none

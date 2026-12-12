@@ -1649,9 +1649,13 @@ window.setStudentGroup = async (uid, gid, reopenGid) => {
 PAGES.courses = async (c) => {
   if (!canApp('academy', 'view')) return PAGES.courses_trainee(c);
   const canManage = canApp('academy', 'edit');
-  const [rounds, students] = await Promise.all([GET('/api/rounds'), GET('/api/users?role=trainee')]);
+  const [rounds, students, vids] = await Promise.all([GET('/api/rounds'), GET('/api/users?role=trainee'),
+    GET('/api/videos').catch(() => [])]);
   window._rounds = rounds;
   const cnt = (rid) => students.filter((u) => u.round_id === rid).length;
+  // how much of the course is actually up there. A round with no lessons in
+  // it is the thing he most needs to see from this screen.
+  const lessons = (rid) => (vids || []).filter((v) => Number(v.round_id) === Number(rid)).length;
 
   const kinds = [
     { key: 'online', icon: 'laptop', name: 'Online', full: 'Online course',
@@ -1688,11 +1692,12 @@ PAGES.courses = async (c) => {
       <div class="ch-name">${esc(k.full)}</div>
       <div class="ch-sub">${esc(k.blurb)}${enrolled ? ` · ${enrolled} student${enrolled === 1 ? '' : 's'}` : ''}</div>
     </div>
-    ${canManage && list.length ? `<button class="btn list-add" onclick="addRound('${tab}')">＋ New ${k.name.toLowerCase()} round</button>` : ''}
+    ${canManage && list.length ? `<button class="btn list-add" onclick="addRound('${tab}')">＋ New ${k.name.toLowerCase()} round</button>
+      <button class="btn sec list-add" onclick="addVideo('${tab}','')">${ic('play', 16, 'ic-lead')}Upload a lesson</button>` : ''}
     ${list.length ? `<div class="card rnd-list" style="--c1:${k.c1};--c2:${k.c2};--glow:${k.glow}">${list.map((r) => `<div class="item rnd" onclick="openRound(${r.id})">
         <div class="rnd-no">${esc(String(r.number || '#'))}</div>
         <div class="main"><div class="nm">${esc(r.name)}</div>
-          <div class="sub">${cnt(r.id)} student${cnt(r.id) === 1 ? '' : 's'}${r.start_date ? ' · starts ' + fmtDay(r.start_date) : ''}${r.description ? ' · ' + esc(r.description) : ''}</div></div>
+          <div class="sub">${cnt(r.id)} student${cnt(r.id) === 1 ? '' : 's'} · ${lessons(r.id)} lesson${lessons(r.id) === 1 ? '' : 's'}${r.start_date ? ' · starts ' + fmtDay(r.start_date) : ''}${r.description ? ' · ' + esc(r.description) : ''}</div></div>
         <span class="chev" aria-hidden="true">›</span></div>`).join('')}</div>`
       : `<div class="card">${empty(`No ${k.name.toLowerCase()} round yet`, k.icon, {
           hint: canManage ? 'Open one and the students you add to it will see their lessons, tasks and fees here.' : 'Nothing has been opened in this part of the academy yet.',
@@ -1955,6 +1960,8 @@ window.addVideo = async (kind, presetRound) => {
     { name: 'kind', label: 'Course type', type: 'select', value: kind === 'onsite' ? 'onsite' : 'online', options: [{ value: 'online', label: 'Online Course' }, { value: 'onsite', label: 'In‑person' }] },
     { name: 'round_id', label: 'Round', type: 'select', value: presetRound || '', options: [{ value: '', label: 'All rounds' }, ...rounds.map((r) => ({ value: r.id, label: r.name }))] },
     { name: 'group_id', label: 'Group (optional)', type: 'select', options: grpOpts },
+    { name: 'position', label: 'Lesson number', type: 'number', placeholder: 'Leave blank to put it last',
+      hint: 'The order she watches them in — 1, 2, 3…' },
     { name: 'description', label: 'Description', type: 'textarea' },
     { name: 'url', label: 'Link (YouTube or any URL)', placeholder: 'https://...' },
     { name: 'file', label: 'Upload a video', type: 'file', accept: 'video/*' },
