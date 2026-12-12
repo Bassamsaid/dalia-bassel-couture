@@ -1,8 +1,8 @@
 // Dalia Bassel Couture — service worker: network-first shell, cache-first images
 // The version here and APP_VERSION in app.js move together.
-const CACHE = 'dalia-v236';
+const CACHE = 'dalia-v237';
 const IMG_CACHE = 'dalia-img'; // uploaded files have immutable names -> safe to cache forever
-const ASSETS = ['/', '/index.html', '/styles.css', '/app.js', '/admin.js', '/stock.js', '/stock.css', '/portal.js', '/manifest.json', '/icon.svg',
+const ASSETS = ['/', '/index.html', '/app', '/app.html', '/styles.css', '/app.js', '/admin.js', '/stock.js', '/stock.css', '/portal.js', '/manifest.json', '/icon.svg',
   '/fonts/Inter-latin.woff2', '/fonts/Inter-latin-ext.woff2', '/fonts/CormorantGaramond-latin.woff2', '/fonts/CormorantGaramond-latin-ext.woff2'];
 // Videos are streamed in pieces (Range requests); a cached whole file answering
 // those stops iPhones playing them inline, so they always come from the server.
@@ -34,10 +34,12 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(new Promise((resolve) => {
     let done = false;
     const finish = (r) => { if (!done && r) { done = true; resolve(r); } };
-    // Only a whole page may fall back to the front page; a script or stylesheet
-    // that got the front page instead breaks the app without a word.
+    // Only a whole page may fall back to the app's shell; a script or stylesheet
+    // that got a page instead breaks the app without a word. The shell is
+    // app.html, not index.html: index.html is the public website, and a team
+    // member offline wants the app she was in, not the shop window.
     const page = e.request.mode === 'navigate';
-    const cached = () => caches.match(e.request).then((hit) => hit || (page ? caches.match('/index.html') : undefined));
+    const cached = () => caches.match(e.request).then((hit) => hit || (page ? caches.match('/app.html') : undefined));
     const timer = page ? setTimeout(() => cached().then(finish), 6000) : null;
     fetch(e.request).then((res) => {
       clearTimeout(timer);

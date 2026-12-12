@@ -4927,7 +4927,16 @@ function serveStatic(req, res, pathname, open = false) {
     // by screen. It has its own front page, so asking for the folder must not
     // fall through to the app in service and quietly serve the old one instead.
     const forNext = pathname === '/next' || pathname === '/next/';
-    filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : forNext ? 'next/index.html' : pathname);
+    // index.html is the house's shop window: a plain page a stranger can read
+    // without an account, and the one a search engine indexes. The app's shell
+    // is app.html and answers for /app and for every address inside the app,
+    // through the fallback below. Named this way round because the two hosts
+    // disagree about rewrites but agree that "/" is index.html.
+    const forApp = pathname === '/app' || pathname === '/app/';
+    filePath = path.join(PUBLIC_DIR,
+      pathname === '/' ? 'index.html'
+        : forApp ? 'app.html'
+          : forNext ? 'next/index.html' : pathname);
   }
   // inside the folder itself: "uploads2/…" also starts with "uploads"
   if (!path.resolve(filePath).startsWith(path.resolve(root) + path.sep)) return send(res, 403, { error: 'forbidden' });
@@ -4963,7 +4972,7 @@ function serveStatic(req, res, pathname, open = false) {
     if (err) {
       // SPA fallback — each app answers for its own addresses
       if (!pathname.startsWith('/api') && !pathname.startsWith('/uploads')) {
-        const shell = pathname.startsWith('/next/') ? path.join(PUBLIC_DIR, 'next', 'index.html') : path.join(PUBLIC_DIR, 'index.html');
+        const shell = pathname.startsWith('/next/') ? path.join(PUBLIC_DIR, 'next', 'index.html') : path.join(PUBLIC_DIR, 'app.html');
         return fs.readFile(shell, (e2, d2) => e2 ? send(res, 404, { error: 'not found' }) : res.writeHead(200, { 'Content-Type': MIME['.html'] }) & res.end(d2));
       }
       return send(res, 404, { error: 'not found' });
