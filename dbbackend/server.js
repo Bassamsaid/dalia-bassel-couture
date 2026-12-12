@@ -94,6 +94,9 @@ const MIME = {
   '.gif': 'image/gif', '.svg': 'image/svg+xml', '.webp': 'image/webp',
   '.ico': 'image/x-icon', '.mp4': 'video/mp4', '.webm': 'video/webm',
   '.mov': 'video/quicktime', '.woff2': 'font/woff2',
+  // robots.txt and sitemap.xml: a crawler that is served these as a download
+  // may not read them at all
+  '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml; charset=utf-8',
 };
 
 // ---------- helpers ----------
@@ -4928,6 +4931,25 @@ async function isPublicUpload(pathname) {
 
 // `open` says an upload is one of the public files: shared caches may keep it.
 // Anything else is the signed-in person's alone, so only her browser keeps it.
+// The public site's addresses, and the file behind each.
+//
+// index.html is the house's shop window: a plain page a stranger can read
+// without an account, and the one a search engine indexes. courses.html is the
+// academy's own page beside it. The app's shell is app.html, which answers for
+// /app and — through the fallback further down — for every address inside the
+// app. Named this way round because the two hosts disagree about rewrites but
+// both agree that "/" is index.html.
+//
+// `/next` is the rewritten app's own corner while it is being built screen by
+// screen. It has its own front page, so asking for the folder must not fall
+// through to the app in service and quietly serve the old one instead.
+const PAGES = {
+  '/': 'index.html',
+  '/courses': 'courses.html',
+  '/app': 'app.html',
+  '/next': 'next/index.html',
+};
+
 function serveStatic(req, res, pathname, open = false) {
   const uploadCache = `${open ? 'public' : 'private'}, max-age=31536000, immutable`;
   let filePath, root;
@@ -4939,17 +4961,10 @@ function serveStatic(req, res, pathname, open = false) {
     // `/next` is the rewritten app's own corner while it is being built screen
     // by screen. It has its own front page, so asking for the folder must not
     // fall through to the app in service and quietly serve the old one instead.
-    const forNext = pathname === '/next' || pathname === '/next/';
-    // index.html is the house's shop window: a plain page a stranger can read
-    // without an account, and the one a search engine indexes. The app's shell
-    // is app.html and answers for /app and for every address inside the app,
-    // through the fallback below. Named this way round because the two hosts
-    // disagree about rewrites but agree that "/" is index.html.
-    const forApp = pathname === '/app' || pathname === '/app/';
-    filePath = path.join(PUBLIC_DIR,
-      pathname === '/' ? 'index.html'
-        : forApp ? 'app.html'
-          : forNext ? 'next/index.html' : pathname);
+    // An address in PAGES is a page, not a file, so the site reads /courses
+    // rather than /courses.html. A trailing slash is the same address.
+    const key = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+    filePath = path.join(PUBLIC_DIR, PAGES[key] || pathname);
   }
   // inside the folder itself: "uploads2/…" also starts with "uploads"
   if (!path.resolve(filePath).startsWith(path.resolve(root) + path.sep)) return send(res, 403, { error: 'forbidden' });

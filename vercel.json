@@ -12,6 +12,8 @@
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/uploads/(.*)", "destination": "/api/index" },
+    { "source": "/courses", "destination": "/courses.html" },
+    { "source": "/courses/", "destination": "/courses.html" },
     { "source": "/(.*)", "destination": "/app.html" }
   ]
 }

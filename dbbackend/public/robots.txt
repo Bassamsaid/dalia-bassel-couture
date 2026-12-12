@@ -1,0 +1,13 @@
+# Dalia Bassel Couture
+# The two public pages are open to everyone. Everything behind the sign-in is
+# the studio's own work — client records, student work, money — and is not for
+# a search engine to hold a copy of.
+User-agent: *
+Allow: /
+Allow: /courses
+Disallow: /app
+Disallow: /api/
+Disallow: /uploads/
+Disallow: /next
+
+Sitemap: https://daliabasselcouture.com/sitemap.xml
