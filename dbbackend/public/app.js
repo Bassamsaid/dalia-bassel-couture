@@ -210,8 +210,27 @@ async function api(method, path, body) {
   if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
   const r = await fetch(path, opt);
   let data = null; try { data = await r.json(); } catch (e) {}
+  // The studio app moved to another address and this old copy takes no more
+  // changes: say so on the whole screen, with the way there, rather than as a
+  // save that quietly failed.
+  if (r.status === 410 && data && data.moved_to) showMoved(data.moved_to);
   if (!r.ok) throw new Error((data && data.error) || 'Connection error');
   return data;
+}
+function showMoved(to) {
+  if (document.getElementById('moved-note')) return;
+  const safe = /^https:\/\//i.test(to) ? to : '';
+  const d = document.createElement('div');
+  d.id = 'moved-note';
+  d.setAttribute('role', 'alertdialog');
+  d.style.cssText = 'position:fixed;inset:0;z-index:99999;display:grid;place-items:center;padding:24px;background:rgba(20,8,40,.72)';
+  d.innerHTML = '<div style="max-width:420px;background:#fff;color:#2a1155;border-radius:16px;padding:24px;font:16px/1.55 system-ui,sans-serif">' +
+    '<h2 style="margin:0 0 8px;font-size:20px">The app has moved</h2>' +
+    '<p style="margin:0 0 14px">Nothing can be saved here any more. Your account and everything in it are at the new address.</p>' +
+    '<a id="moved-go" style="display:block;text-align:center;background:#7c3aed;color:#fff;text-decoration:none;padding:13px;border-radius:12px;font-weight:600">Open the new app</a></div>';
+  document.body.appendChild(d);
+  const a = document.getElementById('moved-go');
+  if (safe) a.href = safe; else a.remove();
 }
 const GET = (p) => api('GET', p);
 const POST = (p, b) => api('POST', p, b);
@@ -808,7 +827,7 @@ async function boot() {
     navigator.serviceWorker.register('/sw.js').then((reg) => { try { reg.update(); } catch (e) {} }).catch(() => {});
   }
 }
-const APP_VERSION = 'v244';
+const APP_VERSION = 'v245';
 // manual escape hatch: clear caches + unregister SW + hard reload
 window.forceUpdate = async () => {
   try { if ('caches' in window) { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } } catch (e) {}

@@ -5031,8 +5031,65 @@ function allowedBy(user, need) {
 // One request. Vercel hands a function the same (req, res) Node gives a server,
 // so this is the handler for both — exported for serverless, and wrapped in an
 // http server below when the file is run directly.
+// After the studio moved its app to another host, this copy stops taking new
+// work (which it would then lose) and sends people to the new address. Set
+// MOVED_TO only on the OLD host, e.g. MOVED_TO=https://new-address. Taking the
+// variable away undoes it at once.
+//   - opening a page shows "the app has moved" with the new address, and goes
+//     there by itself; photos and files go to the same address there;
+//   - nothing can be saved here any more: every change is refused with the new
+//     address. Reading still works, so the admin can still sign in and download
+//     the last backup: open the old address with ?old=1 to stay here.
+const MOVED_TO = /^https:\/\/[^\s/]+(\/[^\s]*)?$/i.test(String(process.env.MOVED_TO || '').trim())
+  ? String(process.env.MOVED_TO).trim().replace(/\/+$/, '') : '';
+if (process.env.MOVED_TO && !MOVED_TO) console.warn('MOVED_TO is set but is not an https:// address, so it is ignored.');
+const MOVED_HOST = MOVED_TO ? new URL(MOVED_TO).host.toLowerCase() : '';
+// Signing in and out are allowed: they are how the admin gets to the backup.
+const MOVED_OPEN = new Set(['POST /api/login', 'POST /api/logout']);
+
+function movedPage(res, to) {
+  const href = String(to).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<meta http-equiv="refresh" content="8;url=${href}"><title>The app has moved — Dalia Bassel</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;background:#f7f3fb;color:#2a1155;margin:0;display:grid;place-items:center;min-height:100vh;padding:24px;box-sizing:border-box}
+main{max-width:440px;background:#fff;border-radius:16px;padding:28px;box-shadow:0 10px 40px rgba(42,17,85,.12)}h1{font-size:22px;margin:0 0 8px}
+a.b{display:block;text-align:center;background:#7c3aed;color:#fff;text-decoration:none;padding:14px;border-radius:12px;font-weight:600;margin:18px 0}
+p{margin:8px 0}small{color:#6b5a86}</style></head><body><main>
+<h1>The app has moved</h1>
+<p>Dalia Bassel's studio app now lives at a new address. Your account, your password and everything in it are there.</p>
+<a class="b" href="${href}">Open the new app</a>
+<p><small>If you added the app to your home screen, open the new address and add it again (Share → Add to Home Screen on iPhone, or ⋮ → Install app on Android), then remove the old icon.</small></p>
+<p><small>Going there by itself in a few seconds…</small></p>
+</main></body></html>`);
+}
+
 async function handle(req, res) {
   try {
+    // Never on the new host itself (a copied variable would send it round in circles).
+    const here = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    if (MOVED_TO && here !== MOVED_HOST && !process.env.VERCEL) {
+      const where = new URL(req.url, 'http://x');
+      const p = where.pathname;
+      if (p.startsWith('/api/') || p === '/api') {
+        const key = `${req.method} ${p}`;
+        if (req.method !== 'GET' && req.method !== 'HEAD' && !MOVED_OPEN.has(key)) {
+          req.resume(); // let a big upload finish arriving, so the browser reads this answer
+          return send(res, 410, { error: `The studio app has moved. Open it at ${MOVED_TO} and sign in there — nothing can be saved here any more.`, moved_to: MOVED_TO });
+        }
+        // reading, signing in and out: carry on below
+      } else if (p.startsWith('/uploads/')) {
+        // files are read as usual: the old pages still show them
+      } else if (where.searchParams.get('old') === '1' || /(?:^|;\s*)stay_old=1/.test(req.headers.cookie || '')) {
+        // the admin, on purpose, to download the last backup
+        if (where.searchParams.get('old') === '1') res.setHeader('Set-Cookie', 'stay_old=1; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax; Secure');
+      } else if (/\.(js|css|png|jpe?g|webp|svg|ico|woff2?|json|webmanifest|txt|xml)$/i.test(p) || p === '/sw.js') {
+        // the app's own files: as usual, so an open app keeps working read-only
+      } else {
+        return movedPage(res, MOVED_TO + p + where.search);
+      }
+    }
     // The schema is built once per cold start, before anything reads. A failure
     // here is configuration, not a bad request, and saying so beats the browser's
     // generic connection error.
